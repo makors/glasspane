@@ -312,7 +312,17 @@ function Invoke-Logged([string]$File, [string[]]$Arguments = @()) {
 
 if ($Stage -eq 1) {
     Invoke-Logged powercfg.exe @('/h', 'off')
+    Invoke-Logged powercfg.exe @('/setactive', 'SCHEME_MIN')
+    Invoke-Logged fsutil.exe @('behavior', 'set', 'disablelastaccess', '1')
     Invoke-Logged reg.exe @('add', 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power', '/v', 'HiberbootEnabled', '/t', 'REG_DWORD', '/d', '0', '/f')
+    Invoke-Logged reg.exe @('add', 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance', '/v', 'MaintenanceDisabled', '/t', 'REG_DWORD', '/d', '1', '/f')
+    Invoke-Logged reg.exe @('add', 'HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection', '/v', 'AllowTelemetry', '/t', 'REG_DWORD', '/d', '0', '/f')
+    Invoke-Logged reg.exe @('add', 'HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent', '/v', 'DisableWindowsConsumerFeatures', '/t', 'REG_DWORD', '/d', '1', '/f')
+    Invoke-Logged reg.exe @('add', 'HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent', '/v', 'DisableCloudOptimizedContent', '/t', 'REG_DWORD', '/d', '1', '/f')
+    Invoke-Logged reg.exe @('add', 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search', '/v', 'AllowCortana', '/t', 'REG_DWORD', '/d', '0', '/f')
+    Invoke-Logged reg.exe @('add', 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search', '/v', 'DisableWebSearch', '/t', 'REG_DWORD', '/d', '1', '/f')
+    Invoke-Logged reg.exe @('add', 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Search', '/v', 'ConnectedSearchUseWeb', '/t', 'REG_DWORD', '/d', '0', '/f')
+    Invoke-Logged reg.exe @('add', 'HKLM\SOFTWARE\Policies\Microsoft\Windows Defender', '/v', 'DisableAntiSpyware', '/t', 'REG_DWORD', '/d', '1', '/f')
 
     try {
         $cs = Get-WmiObject -Class Win32_ComputerSystem -EnableAllPrivileges
@@ -328,7 +338,14 @@ if ($Stage -eq 1) {
         'TabletInputService','wuauserv','UsoSvc','WaaSMedicSvc','BITS','DoSvc','diagsvc',
         'WMPNetworkSvc','RetailDemo','WerSvc','RemoteRegistry','CscService','TrkWks',
         'LanmanServer','wisvc','SecurityHealthService','edgeupdate','edgeupdatem',
-        'MicrosoftEdgeElevationService','DPS','WdiServiceHost','WdiSystemHost','MapsBroker'
+        'MicrosoftEdgeElevationService','DPS','WdiServiceHost','WdiSystemHost','MapsBroker',
+        'W32Time','CertPropSvc','SCardSvr','ScDeviceEnum','PcaSvc','QWAVE','SSDPSRV',
+        'upnphost','FDResPub','fdPHost','lfsvc','Wecsvc','DusmSvc','NcbService',
+        'RasMan','RasAuto','RemoteAccess','SharedAccess','iphlpsvc','WinHttpAutoProxySvc',
+        'Netman','netprofm','NlaSvc','cdpsvc','PhoneSvc','PimIndexMaintenanceSvc',
+        'UnistoreSvc','UserDataSvc','TieringEngineService','SmsRouter','WwanSvc',
+        'XblAuthManager','XblGameSave','XboxNetApiSvc','XboxGipSvc','WpnService',
+        'WinDefend','WdNisSvc','Sense','ShellHWDetection'
     )
     foreach ($name in $services) {
         Invoke-Logged sc.exe @('config', $name, 'start=', 'disabled')
@@ -357,13 +374,58 @@ if ($Stage -eq 1) {
 
     try { Set-MpPreference -DisableRealtimeMonitoring $true } catch { Write-Host $_ }
     try {
-        Get-ScheduledTask | Where-Object { $_.TaskName -match 'Customer Experience Improvement Program|Consolidator|UsbCeip|DmClient|Feedback|DiskFootprint|Scheduled Defrag' } |
+        Get-ScheduledTask | Where-Object { $_.TaskName -match 'Customer Experience Improvement Program|Consolidator|UsbCeip|DmClient|Feedback|DiskFootprint|Scheduled Defrag|ProgramDataUpdater|Microsoft Compatibility Appraiser|WinSAT|Maintenance|WindowsUpdate|UpdateOrchestrator' } |
             Disable-ScheduledTask -ErrorAction SilentlyContinue
+        $taskPrefixes = @(
+            '\Microsoft\Windows\Application Experience\',
+            '\Microsoft\Windows\Autochk\',
+            '\Microsoft\Windows\Customer Experience Improvement Program\',
+            '\Microsoft\Windows\Defrag\',
+            '\Microsoft\Windows\Diagnosis\',
+            '\Microsoft\Windows\DiskDiagnostic\',
+            '\Microsoft\Windows\Feedback\',
+            '\Microsoft\Windows\Maintenance\',
+            '\Microsoft\Windows\Maps\',
+            '\Microsoft\Windows\MemoryDiagnostic\',
+            '\Microsoft\Windows\Power Efficiency Diagnostics\',
+            '\Microsoft\Windows\RecoveryEnvironment\',
+            '\Microsoft\Windows\SoftwareProtectionPlatform\',
+            '\Microsoft\Windows\UpdateOrchestrator\',
+            '\Microsoft\Windows\WindowsUpdate\',
+            '\Microsoft\Windows\Workplace Join\'
+        )
+        foreach ($prefix in $taskPrefixes) {
+            Get-ScheduledTask -TaskPath ($prefix + '*') -ErrorAction SilentlyContinue |
+                Disable-ScheduledTask -ErrorAction SilentlyContinue
+        }
     } catch { Write-Host $_ }
 } else {
     Invoke-Logged powercfg.exe @('/h', 'off')
+    Invoke-Logged powercfg.exe @('/setactive', 'SCHEME_MIN')
     Invoke-Logged reg.exe @('add', 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power', '/v', 'HiberbootEnabled', '/t', 'REG_DWORD', '/d', '0', '/f')
-    Invoke-Logged dism.exe @('/Online', '/Cleanup-Image', '/StartComponentCleanup')
+
+    $appxPatterns = @(
+        'Microsoft.549981C3F5F10','Microsoft.BingNews','Microsoft.BingWeather','Microsoft.Clipchamp',
+        'Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.Microsoft3DViewer','Microsoft.MicrosoftOfficeHub',
+        'Microsoft.MicrosoftSolitaireCollection','Microsoft.MixedReality.Portal','Microsoft.Office.OneNote',
+        'Microsoft.People','Microsoft.SkypeApp','Microsoft.StorePurchaseApp','Microsoft.Todos',
+        'Microsoft.WindowsAlarms','Microsoft.WindowsCamera','Microsoft.WindowsCommunicationsApps',
+        'Microsoft.WindowsFeedbackHub','Microsoft.WindowsMaps','Microsoft.WindowsSoundRecorder',
+        'Microsoft.Xbox.TCUI','Microsoft.XboxApp','Microsoft.XboxGameOverlay','Microsoft.XboxGamingOverlay',
+        'Microsoft.XboxIdentityProvider','Microsoft.XboxSpeechToTextOverlay','Microsoft.YourPhone',
+        'Microsoft.ZuneMusic','Microsoft.ZuneVideo','MicrosoftTeams'
+    )
+    foreach ($pattern in $appxPatterns) {
+        try {
+            Get-AppxPackage -AllUsers -Name $pattern -ErrorAction SilentlyContinue |
+                Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
+            Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -eq $pattern } |
+                Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null
+        } catch { Write-Host $_ }
+    }
+
+    Invoke-Logged dism.exe @('/Online', '/Cleanup-Image', '/StartComponentCleanup', '/ResetBase')
 
     $paths = @(
         'C:\Windows\Temp\*',

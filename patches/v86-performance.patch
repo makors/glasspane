@@ -1,0 +1,185 @@
+diff --git a/src/buffer.js b/src/buffer.js
+index 828797f1..7d365013 100644
+--- a/src/buffer.js
++++ b/src/buffer.js
+@@ -5,6 +5,8 @@ import { dbg_assert, dbg_log } from "./log.js";
+ // The smallest size the emulated hardware can emit
+ const BLOCK_SIZE = 256;
+ 
++const PARTFILE_CACHE_SIZE = 256 * 1024 * 1024;
++
+ const ASYNC_SAFE = false;
+ 
+ /**
+@@ -274,6 +276,7 @@ AsyncXHRBuffer.prototype.set = function(start, data, fn)
+ 
+     var start_block = start / BLOCK_SIZE;
+     var block_count = len / BLOCK_SIZE;
++    let stored_data;
+ 
+     for(var i = 0; i < block_count; i++)
+     {
+@@ -281,7 +284,8 @@ AsyncXHRBuffer.prototype.set = function(start, data, fn)
+ 
+         if(block === undefined)
+         {
+-            const data_slice = data.slice(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
++            if(!stored_data) stored_data = data.slice();
++            const data_slice = stored_data.subarray(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
+             this.block_cache.set(start_block + i, data_slice);
+         }
+         else
+@@ -436,6 +440,8 @@ export function AsyncXHRPartfileBuffer(filename, size, fixed_chunk_size, partfil
+ 
+     this.cache_reads = !!fixed_chunk_size; // TODO: could also be useful in other cases (needs testing)
+ 
++    this.chunk_cache = new Map();
++
+     this.onload = undefined;
+     this.onprogress = undefined;
+ }
+@@ -524,8 +530,8 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
+                             block = new Uint8Array(decompressed);
+                         }
+ 
+-                        blocks.set(block, i * this.fixed_chunk_size);
+                         this.handle_read((start_index + i) * this.fixed_chunk_size, this.fixed_chunk_size|0, block);
++                        blocks.set(block, i * this.fixed_chunk_size);
+ 
+                         finished++;
+                         if(finished === total_count)
+@@ -555,10 +561,119 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
+     }
+ };
+ 
+-AsyncXHRPartfileBuffer.prototype.get_from_cache = AsyncXHRBuffer.prototype.get_from_cache;
++AsyncXHRPartfileBuffer.prototype.chunk_cache_get = function(index)
++{
++    const block = this.chunk_cache.get(index);
++
++    if(block !== undefined)
++    {
++        this.chunk_cache.delete(index);
++        this.chunk_cache.set(index, block);
++    }
++
++    return block;
++};
++
++AsyncXHRPartfileBuffer.prototype.chunk_cache_set = function(index, block)
++{
++    if(this.chunk_cache.has(index))
++    {
++        this.chunk_cache.delete(index);
++    }
++
++    this.chunk_cache.set(index, block);
++
++    const max_chunks = Math.max(16, Math.floor(PARTFILE_CACHE_SIZE / this.fixed_chunk_size));
++    while(this.chunk_cache.size > max_chunks)
++    {
++        const oldest = this.chunk_cache.keys().next().value;
++        this.chunk_cache.delete(oldest);
++    }
++};
++
++AsyncXHRPartfileBuffer.prototype.get_from_cache = function(offset, len)
++{
++    if(!this.fixed_chunk_size)
++    {
++        return AsyncXHRBuffer.prototype.get_from_cache.call(this, offset, len);
++    }
++
++    if(len === BLOCK_SIZE)
++    {
++        const write_block = this.block_cache.get(offset / BLOCK_SIZE);
++        if(write_block)
++        {
++            return write_block;
++        }
++
++        const chunk_index = Math.floor(offset / this.fixed_chunk_size);
++        const chunk = this.chunk_cache_get(chunk_index);
++        if(!chunk)
++        {
++            return;
++        }
++
++        const chunk_offset = offset - chunk_index * this.fixed_chunk_size;
++        return chunk.subarray(chunk_offset, chunk_offset + BLOCK_SIZE);
++    }
++
++    const result = new Uint8Array(len);
++    const end = offset + len;
++    let current_chunk_index = -1;
++    let chunk;
++
++    for(let position = offset; position < end; position += BLOCK_SIZE)
++    {
++        const write_block = this.block_cache.get(position / BLOCK_SIZE);
++        if(write_block)
++        {
++            result.set(write_block, position - offset);
++            continue;
++        }
++
++        const chunk_index = Math.floor(position / this.fixed_chunk_size);
++        if(chunk_index !== current_chunk_index)
++        {
++            current_chunk_index = chunk_index;
++            chunk = this.chunk_cache_get(chunk_index);
++        }
++        if(!chunk)
++        {
++            return;
++        }
++
++        const chunk_offset = position - chunk_index * this.fixed_chunk_size;
++        result.set(chunk.subarray(chunk_offset, chunk_offset + BLOCK_SIZE), position - offset);
++    }
++
++    return result;
++};
++
+ AsyncXHRPartfileBuffer.prototype.get_and_cache = AsyncXHRBuffer.prototype.get_and_cache;
+ AsyncXHRPartfileBuffer.prototype.set = AsyncXHRBuffer.prototype.set;
+-AsyncXHRPartfileBuffer.prototype.handle_read = AsyncXHRBuffer.prototype.handle_read;
++
++AsyncXHRPartfileBuffer.prototype.handle_read = function(offset, len, block)
++{
++    if(!this.fixed_chunk_size || len !== this.fixed_chunk_size || offset % this.fixed_chunk_size)
++    {
++        AsyncXHRBuffer.prototype.handle_read.call(this, offset, len, block);
++        return;
++    }
++
++    const start_block = offset / BLOCK_SIZE;
++    const block_count = len / BLOCK_SIZE;
++
++    for(let i = 0; i < block_count; i++)
++    {
++        const cached_write = this.block_cache.get(start_block + i);
++        if(cached_write)
++        {
++            block.set(cached_write, i * BLOCK_SIZE);
++        }
++    }
++
++    this.chunk_cache_set(offset / this.fixed_chunk_size, block);
++};
+ //AsyncXHRPartfileBuffer.prototype.get_block_cache = AsyncXHRBuffer.prototype.get_block_cache;
+ AsyncXHRPartfileBuffer.prototype.get_state = AsyncXHRBuffer.prototype.get_state;
+ AsyncXHRPartfileBuffer.prototype.set_state = AsyncXHRBuffer.prototype.set_state;
+diff --git a/src/main.js b/src/main.js
+index fcc588f0..28edeec0 100644
+--- a/src/main.js
++++ b/src/main.js
+@@ -113,7 +113,7 @@ if(typeof process !== "undefined")
+     v86.prototype.register_yield = function() {};
+     v86.prototype.unregister_yield = function() {};
+ }
+-else if(globalThis["scheduler"] && typeof globalThis["scheduler"]["postTask"] === "function" && location.href.includes("use-scheduling-api"))
++else if(globalThis["scheduler"] && typeof globalThis["scheduler"]["postTask"] === "function")
+ {
+     v86.prototype.yield = function(t, tick)
+     {

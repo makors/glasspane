@@ -445,7 +445,7 @@
   </div>
 </div>
 
-<script src="assets/v86/libv86.js"></script>
+<script src="assets/v86/libv86.js?v=20261201-cache"></script>
 <script>
 'use strict';
 
@@ -470,7 +470,12 @@ let statusTimer = 0;
 let absoluteMouse = false;
 let captureInProgress = false;
 let ideReadsInFlight = 0;
-let memorySizeBytes = 512 * 1024 * 1024;
+let ideReadCount = 0;
+let ideReadBytes = 0;
+let ideWriteCount = 0;
+let ideWriteBytes = 0;
+let lastIdeActivity = performance.now();
+let memorySizeBytes = 1024 * 1024 * 1024;
 const ideReadWaiters = new Set();
 
 // `clearAfter` (ms) makes a message transient: it gives the line back to the hint.
@@ -551,7 +556,7 @@ function createEmulator() {
   const stateMemoryMiB = bootConfig.type === 'disk' && bootConfig.manifest.memory_size
     ? bootConfig.manifest.memory_size / (1024 * 1024)
     : 0;
-  const memoryMiB = stateMemoryMiB || Number(params.get('ram') || 512);
+  const memoryMiB = stateMemoryMiB || Number(params.get('ram') || 1024);
   memorySizeBytes = memoryMiB * 1024 * 1024;
   const options = Object.assign({
     wasm_path: 'assets/v86/v86.wasm',
@@ -618,12 +623,20 @@ function createEmulator() {
   emulator.add_listener('ide-read-start', () => {
     ideReadsInFlight++;
   });
-  emulator.add_listener('ide-read-end', () => {
+  emulator.add_listener('ide-read-end', args => {
     ideReadsInFlight = Math.max(0, ideReadsInFlight - 1);
+    ideReadCount++;
+    ideReadBytes += args && args[1] || 0;
+    lastIdeActivity = performance.now();
     if(!ideReadsInFlight) {
       for(const resolve of ideReadWaiters) resolve();
       ideReadWaiters.clear();
     }
+  });
+  emulator.add_listener('ide-write-end', args => {
+    ideWriteCount++;
+    ideWriteBytes += args && args[1] || 0;
+    lastIdeActivity = performance.now();
   });
 
   emulator.add_listener('vmware-absolute-mouse', enabled => {
@@ -655,6 +668,16 @@ function createEmulator() {
     // Also covers resuming a stopped machine, where "ready" does not fire again.
     if(startedAt) enterRunning();
   });
+
+  const autosaveMs = Number(new URLSearchParams(location.search).get('autosave') || 0);
+  if(autosaveMs) {
+    const timer = setInterval(() => {
+      if(captureInProgress || $('savestate').disabled || !emulator.is_running()) return;
+      if(ideReadsInFlight || performance.now() - lastIdeActivity < autosaveMs) return;
+      clearInterval(timer);
+      $('savestate').click();
+    }, 1000);
+  }
   emulator.add_listener('emulator-stopped', () => {
     $('savestate').disabled = true;
     if(document.pointerLockElement) document.exitPointerLock();
@@ -744,6 +767,63 @@ function waitForIdeReads(timeoutMs = 10000) {
     }, timeoutMs);
   });
 }
+
+function glasspaneMetrics() {
+  const cpu = emulator && emulator.v86 && emulator.v86.cpu;
+  const disk = cpu && cpu.devices && cpu.devices.ide && cpu.devices.ide.primary && cpu.devices.ide.primary.master && cpu.devices.ide.primary.master.buffer;
+  return {
+    running: emulator && emulator.is_running ? emulator.is_running() : false,
+    instructionCounter: emulator && emulator.get_instruction_counter ? emulator.get_instruction_counter() >>> 0 : 0,
+    ideReadsInFlight,
+    ideReadCount,
+    ideReadBytes,
+    ideWriteCount,
+    ideWriteBytes,
+    readChunks: disk && disk.chunk_cache ? disk.chunk_cache.size : 0,
+    writeBlocks: disk && disk.block_cache_is_write ? disk.block_cache_is_write.size : 0,
+    heapMiB: performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : 0,
+  };
+}
+
+async function benchmarkStartMenu(timeoutMs = 10000) {
+  if(!emulator || !emulator.keyboard_send_scancodes) throw new Error('emulator is not ready');
+  const canvas = screenContainer.querySelector('canvas');
+  if(!canvas) throw new Error('screen canvas is missing');
+  const context = canvas.getContext('2d');
+  const width = Math.min(420, canvas.width);
+  const height = Math.min(560, canvas.height - 48);
+  const left = 0;
+  const top = Math.max(0, canvas.height - 48 - height);
+  const sample = () => {
+    const pixels = context.getImageData(left, top, width, height).data;
+    let hash = 0;
+    for(let i = 0; i < pixels.length; i += 64) hash = (hash * 31 + pixels[i]) >>> 0;
+    return hash;
+  };
+  const before = sample();
+  const firstCounter = emulator.get_instruction_counter() >>> 0;
+  const started = performance.now();
+  await emulator.keyboard_send_scancodes([0x1d, 0x01, 0x81, 0x9d], 8);
+  let changed = false;
+  while(performance.now() - started < timeoutMs) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    if(sample() !== before) {
+      changed = true;
+      break;
+    }
+  }
+  const elapsed = performance.now() - started;
+  const instructions = (emulator.get_instruction_counter() - firstCounter) >>> 0;
+  return {
+    changed,
+    elapsedMs: Math.round(elapsed),
+    millionsOfInstructionsPerSecond: Math.round(instructions / elapsed / 1000),
+    metrics: glasspaneMetrics(),
+  };
+}
+
+window.glasspaneMetrics = glasspaneMetrics;
+window.benchmarkStartMenu = benchmarkStartMenu;
 
 $('savestate').addEventListener('click', async () => {
   if(!emulator) return;
