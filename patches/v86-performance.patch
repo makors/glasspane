@@ -1,5 +1,74 @@
+diff --git a/src/acpi.js b/src/acpi.js
+index e591ab43..c97fecfc 100644
+--- a/src/acpi.js
++++ b/src/acpi.js
+@@ -22,7 +22,7 @@ export function ACPI(cpu)
+     var io = cpu.io;
+ 
+     var acpi = {
+-        pci_id: 0x07 << 3,
++        pci_id: (0x01 << 3) | 3,
+         pci_space: [
+             0x86, 0x80, 0x13, 0x71, 0x07, 0x00, 0x80, 0x02, 0x08, 0x00, 0x80, 0x06, 0x00, 0x00, 0x80, 0x00,
+             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+diff --git a/src/browser/starter.js b/src/browser/starter.js
+index d65bd6ca..b2752fd4 100644
+--- a/src/browser/starter.js
++++ b/src/browser/starter.js
+@@ -700,7 +700,7 @@ V86.prototype.zstd_decompress = function(decompressed_size, src)
+  */
+ V86.prototype.zstd_decompress_worker = async function(decompressed_size, src)
+ {
+-    if(!this.zstd_worker)
++    if(!this.zstd_workers)
+     {
+         function the_worker()
+         {
+@@ -748,27 +748,36 @@ V86.prototype.zstd_decompress_worker = async function(decompressed_size, src)
+             };
+         }
+ 
++        const worker_count = Math.min(4, Math.max(1, this.zstd_worker_count || 4));
+         const url = URL.createObjectURL(new Blob(["(" + the_worker.toString() + ")()"], { type: "text/javascript" }));
+-        this.zstd_worker = new Worker(url);
++        this.zstd_workers = [];
++        this.zstd_worker_next = 0;
++        for(let i = 0; i < worker_count; i++)
++        {
++            const worker = new Worker(url);
++            const wasm_source = this.wasm_source.slice(0);
++            worker.postMessage(wasm_source, [wasm_source]);
++            this.zstd_workers.push(worker);
++        }
+         URL.revokeObjectURL(url);
+-        this.zstd_worker.postMessage(this.wasm_source, [this.wasm_source]);
+     }
+ 
++    const worker = this.zstd_workers[this.zstd_worker_next++ % this.zstd_workers.length];
+     return new Promise(resolve => {
+         const id = this.zstd_worker_request_id++;
+         const done = async e =>
+         {
+             if(e.data.id === id)
+             {
+-                this.zstd_worker.removeEventListener("message", done);
++                worker.removeEventListener("message", done);
+                 dbg_assert(decompressed_size === e.data.result.byteLength);
+                 resolve(e.data.result);
+             }
+         };
+-        this.zstd_worker.addEventListener("message", done);
+-        this.zstd_worker.postMessage({ src, decompressed_size, id }, [src.buffer]);
++        worker.addEventListener("message", done);
++        worker.postMessage({ src, decompressed_size, id }, [src.buffer]);
+     });
+-};
++}
+ 
+ V86.prototype.get_bzimage_initrd_from_filesystem = function(filesystem)
+ {
 diff --git a/src/buffer.js b/src/buffer.js
-index 828797f1..7d365013 100644
+index 828797f1..8ccb6572 100644
 --- a/src/buffer.js
 +++ b/src/buffer.js
 @@ -5,6 +5,8 @@ import { dbg_assert, dbg_log } from "./log.js";
@@ -29,16 +98,26 @@ index 828797f1..7d365013 100644
              this.block_cache.set(start_block + i, data_slice);
          }
          else
-@@ -436,6 +440,8 @@ export function AsyncXHRPartfileBuffer(filename, size, fixed_chunk_size, partfil
+@@ -412,7 +416,7 @@ AsyncXHRBuffer.prototype.set_state = function(state)
+  * @param {number|undefined} fixed_chunk_size
+  * @param {boolean|undefined} partfile_alt_format
+  */
+-export function AsyncXHRPartfileBuffer(filename, size, fixed_chunk_size, partfile_alt_format, zstd_decompress)
++export function AsyncXHRPartfileBuffer(filename, size, fixed_chunk_size, partfile_alt_format, zstd_decompress, cache_size)
+ {
+     const parts = filename.match(/\.[^\.]+(\.zst)?$/);
+ 
+@@ -436,6 +440,9 @@ export function AsyncXHRPartfileBuffer(filename, size, fixed_chunk_size, partfil
  
      this.cache_reads = !!fixed_chunk_size; // TODO: could also be useful in other cases (needs testing)
  
 +    this.chunk_cache = new Map();
++    this.cache_size = cache_size || PARTFILE_CACHE_SIZE;
 +
      this.onload = undefined;
      this.onprogress = undefined;
  }
-@@ -524,8 +530,8 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
+@@ -524,8 +531,8 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
                              block = new Uint8Array(decompressed);
                          }
  
@@ -48,7 +127,7 @@ index 828797f1..7d365013 100644
  
                          finished++;
                          if(finished === total_count)
-@@ -555,10 +561,119 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
+@@ -555,10 +562,119 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
      }
  };
  
@@ -75,7 +154,7 @@ index 828797f1..7d365013 100644
 +
 +    this.chunk_cache.set(index, block);
 +
-+    const max_chunks = Math.max(16, Math.floor(PARTFILE_CACHE_SIZE / this.fixed_chunk_size));
++    const max_chunks = Math.max(16, Math.floor(this.cache_size / this.fixed_chunk_size));
 +    while(this.chunk_cache.size > max_chunks)
 +    {
 +        const oldest = this.chunk_cache.keys().next().value;
@@ -170,6 +249,28 @@ index 828797f1..7d365013 100644
  //AsyncXHRPartfileBuffer.prototype.get_block_cache = AsyncXHRBuffer.prototype.get_block_cache;
  AsyncXHRPartfileBuffer.prototype.get_state = AsyncXHRBuffer.prototype.get_state;
  AsyncXHRPartfileBuffer.prototype.set_state = AsyncXHRBuffer.prototype.set_state;
+@@ -778,7 +894,7 @@ export function buffer_from_object(obj, zstd_decompress_worker)
+ 
+         if(obj.use_parts)
+         {
+-            return new AsyncXHRPartfileBuffer(obj.url, obj.size, obj.fixed_chunk_size, false, zstd_decompress_worker);
++            return new AsyncXHRPartfileBuffer(obj.url, obj.size, obj.fixed_chunk_size, false, zstd_decompress_worker, obj.cache_size);
+         }
+         else
+         {
+diff --git a/src/ide.js b/src/ide.js
+index 4858cd48..a3c47cf6 100644
+--- a/src/ide.js
++++ b/src/ide.js
+@@ -320,7 +320,7 @@ export function IDEController(cpu, bus, ide_config)
+         const control_base1 = has_secondary ? this.secondary.control_base : 0;
+ 
+         this.name = "ide";
+-        this.pci_id = 0x1E << 3;
++        this.pci_id = (0x01 << 3) | 1;
+         this.pci_space = [
+             vendor_id & 0xFF, vendor_id >> 8, device_id & 0xFF, device_id >> 8, 0x05, 0x00, 0xA0, 0x02,
+             0x00, prog_if, subclass, class_code, 0x00, 0x00, 0x00, 0x00,
 diff --git a/src/main.js b/src/main.js
 index fcc588f0..28edeec0 100644
 --- a/src/main.js
@@ -183,3 +284,16 @@ index fcc588f0..28edeec0 100644
  {
      v86.prototype.yield = function(t, tick)
      {
+diff --git a/src/vga.js b/src/vga.js
+index 9b90f645..54ae031e 100644
+--- a/src/vga.js
++++ b/src/vga.js
+@@ -239,7 +239,7 @@ export function VGAScreen(cpu, bus, screen, vga_memory_size)
+         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0x1a, 0x00, 0x11,
+         0x00, 0x00, 0xbe, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     ];
+-    this.pci_id = 0x12 << 3;
++    this.pci_id = 0x02 << 3;
+     this.pci_bars = [
+         {
+             size: this.vga_memory_size,

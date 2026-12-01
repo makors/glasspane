@@ -445,7 +445,7 @@
   </div>
 </div>
 
-<script src="assets/v86/libv86.js?v=20261201-cache"></script>
+<script src="assets/v86/libv86.js?v=20261201-pcimatch1"></script>
 <script>
 'use strict';
 
@@ -540,12 +540,14 @@ function imageConfig() {
   }
 
   const m = bootConfig.manifest;
+  const diskCacheMiB = Math.max(64, Number(new URLSearchParams(location.search).get('cachemb') || 512));
   return {
     hda: {
       url: m.url,
       async: true,
       use_parts: true,
       fixed_chunk_size: m.fixed_chunk_size,
+      cache_size: diskCacheMiB * 1024 * 1024,
       size: m.size,
     },
   };

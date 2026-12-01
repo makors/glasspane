@@ -274,6 +274,9 @@ if "%FAILED%"=="0" (
   echo Glasspane image preparation failed> C:\glasspane-failed.txt
   echo failure marker written>>"%LOG%"
 )
+rem Give first-boot device installation and shell initialization time to finish
+rem before capturing or booting the image in a much slower emulator.
+timeout /t 180 /nobreak >>"%LOG%" 2>&1
 shutdown /s /f /t 5 >>"%LOG%" 2>&1
 exit /b 0
 CMD
