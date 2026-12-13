@@ -48,6 +48,9 @@ vm.add_listener('emulator-ready', async () => {
         expected.fill(i % 251 + 1, i * pageSize, (i + 1) * pageSize);
         expected.writeUInt32LE(i, i * pageSize);
       }
+      // Exercise multiple input windows, including a refill partway
+      // through a guest RAM page. Repeating patterns compress too well.
+      if(name === 'dense') require('node:crypto').randomFillSync(expected);
       cpu.mem8.set(expected);
       const raw = await vm.save_state();
       // Compare the format-6 buffers against the standalone CPU state.
@@ -66,6 +69,13 @@ vm.add_listener('emulator-ready', async () => {
         input: new Uint8Array(raw),
         maxBuffer: 32 * 1024 * 1024,
       });
+      if(name === 'dense') {
+        assert(zst.length > 4 * 1024 * 1024);
+        for(const end of [2 * 1024 * 1024, zst.length - 1]) {
+          const truncated = Uint8Array.from(zst.subarray(0, end)).buffer;
+          await assert.rejects(() => vm.restore_state(truncated), /Truncated zstd state/);
+        }
+      }
       for(const state of [raw, Uint8Array.from(zst).buffer]) {
         cpu.mem8.fill(0xa5);
         await vm.restore_state(state);

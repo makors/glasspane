@@ -321,10 +321,19 @@ index a672ca47..a27352e4 100644
  export const WASM_TABLE_OFFSET = 1024;
 
 diff --git a/src/cpu.js b/src/cpu.js
-index 61cec324..df8de310 100644
+index 61cec324..2a45bc16 100644
 --- a/src/cpu.js
 +++ b/src/cpu.js
-@@ -458,7 +458,7 @@ CPU.prototype.jit_clear_all_funcs = function()
+@@ -428,6 +428,8 @@ CPU.prototype.wasm_patch = function()
+     this.zstd_get_src_ptr = get_import("zstd_get_src_ptr");
+     this.zstd_free_ctx = get_import("zstd_free_ctx");
+     this.zstd_read = get_import("zstd_read");
++    this.zstd_finished = get_import("zstd_finished");
++    this.zstd_read_into = get_import("zstd_read_into");
+     this.zstd_read_free = get_import("zstd_read_free");
+ };
+
+@@ -458,7 +460,7 @@ CPU.prototype.jit_clear_all_funcs = function()
      }
  };
 
@@ -333,7 +342,7 @@ index 61cec324..df8de310 100644
  {
      var state = [];
 
-@@ -553,7 +553,7 @@ CPU.prototype.get_state = function()
+@@ -553,7 +555,7 @@ CPU.prototype.get_state = function()
      state[74] = this.fpu_dp_selector[0];
      state[75] = this.fpu_opcode[0];
 
@@ -342,7 +351,7 @@ index 61cec324..df8de310 100644
      state[77] = packed_memory;
      state[78] = new Uint8Array(bitmap.get_buffer());
 
-@@ -630,7 +630,7 @@ CPU.prototype.get_state_ioapic = function()
+@@ -630,7 +632,7 @@ CPU.prototype.get_state_ioapic = function()
      return new Uint8Array(this.wasm_memory.buffer, this.get_ioapic_addr(), IOAPIC_STRUCT_SIZE);
  };
 
@@ -351,7 +360,7 @@ index 61cec324..df8de310 100644
  {
      this.memory_size[0] = state[0];
 
-@@ -771,7 +771,9 @@ CPU.prototype.set_state = function(state)
+@@ -771,7 +773,9 @@ CPU.prototype.set_state = function(state)
      if(state[88] !== undefined) this.mxcsr = state[88];
 
      const bitmap = new Bitmap(state[78].buffer);
@@ -362,7 +371,7 @@ index 61cec324..df8de310 100644
      this.unpack_memory(bitmap, packed_memory);
 
      this.update_state_flags();
-@@ -888,52 +890,83 @@ CPU.prototype.set_state_ioapic = function(state)
+@@ -888,52 +892,83 @@ CPU.prototype.set_state_ioapic = function(state)
      }
  };
 
@@ -515,8 +524,75 @@ index 574a78ac..7d56cd5e 100644
 
  pub const CHECK_JIT_STATE_INVARIANTS: bool = false;
 
+diff --git a/src/rust/zstd.rs b/src/rust/zstd.rs
+index aed4f95b..76a44d18 100644
+--- a/src/rust/zstd.rs
++++ b/src/rust/zstd.rs
+@@ -38,6 +38,7 @@ pub struct ZstdContext {
+     src: *mut u8,
+     src_size: u32,
+     src_pos: u32,
++    finished: bool,
+ }
+
+ #[no_mangle]
+@@ -50,6 +51,7 @@ pub unsafe fn zstd_create_ctx(src_size: u32) -> *mut ZstdContext {
+         src,
+         src_size,
+         src_pos: 0,
++        finished: false,
+     };
+     result
+ }
+@@ -64,7 +66,45 @@ pub unsafe fn zstd_free_ctx(ctx: *mut ZstdContext) {
+         alloc::Layout::from_size_align((*ctx).src_size as usize, 1).unwrap(),
+     );
+     ZSTD_freeDStream((*ctx).ctx);
+-    std::ptr::drop_in_place(ctx);
++    alloc::dealloc(ctx.cast(), alloc::Layout::new::<ZstdContext>());
++}
++
++#[no_mangle]
++pub unsafe fn zstd_finished(ctx: *mut ZstdContext) -> bool { (*ctx).finished }
++
++// Read from the current compressed input window. A short read requests
++// another window. The caller owns the output (scratch space or guest RAM).
++#[no_mangle]
++pub unsafe fn zstd_read_into(
++    ctx: *mut ZstdContext,
++    input_len: u32,
++    refill: bool,
++    dst: *mut u8,
++    length: u32,
++) -> i32 {
++    if (*ctx).finished || input_len > (*ctx).src_size {
++        return -1;
++    }
++    if refill {
++        (*ctx).src_pos = 0;
++    }
++    let mut written = 0;
++    let result = ZSTD_decompressStream_simpleArgs(
++        (*ctx).ctx,
++        dst,
++        length,
++        &mut written,
++        (*ctx).src,
++        input_len,
++        &mut (*ctx).src_pos,
++    );
++    (*ctx).finished = result == 0;
++    if ZSTD_isError(result)
++        || ((written < length || result == 0) && (*ctx).src_pos != input_len)
++    {
++        return -1;
++    }
++    written as i32
+ }
+
+ #[no_mangle]
 diff --git a/src/state.js b/src/state.js
-index af430fdc..7dbecb66 100644
+index af430fdc..f78dbf68 100644
 --- a/src/state.js
 +++ b/src/state.js
 @@ -1,6 +1,6 @@
@@ -563,47 +639,161 @@ index af430fdc..7dbecb66 100644
          dbg_assert(buffer.constructor === Uint8Array);
          buffer_block.set(buffer, buffer_infos[i].offset);
      }
-@@ -260,6 +273,11 @@ export function restore_state(cpu, state)
-         const buffer_infos = info_block_obj["buffer_infos"];
-         const buffers = [];
+@@ -242,68 +255,103 @@ export function restore_state(cpu, state)
 
-+        // Format 6 stores packed RAM at CPU slot 77 and its bitmap at 78.
-+        // Stage large RAM buffers at the start of guest RAM itself. Keep the
-+        // ordinary allocation path for devices and mismatched configurations.
-+        const ram = state_object[77];
-+        let packed_size = 0;
-         let position = STATE_INFO_BLOCK_START + info_block_len;
-
-         for(const buffer_info of buffer_infos)
-@@ -272,8 +290,17 @@ export function restore_state(cpu, state)
-                 const ptr = cpu.zstd_read(ctx, front_padding) >>> 0;
-                 cpu.zstd_read_free(ptr, front_padding);
+     if(new Uint32Array(state.buffer, 0, 1)[0] === ZSTD_MAGIC)
+     {
+-        const ctx = cpu.zstd_create_ctx(state.length);
+-
+-        new Uint8Array(cpu.wasm_memory.buffer, cpu.zstd_get_src_ptr(ctx) >>> 0, state.length).set(state);
+-
+-        let ptr = cpu.zstd_read(ctx, 16);
+-        const header_block = new Uint8Array(cpu.wasm_memory.buffer, ptr >>> 0, 16);
+-        const info_block_len = read_state_header(header_block, false);
+-        cpu.zstd_read_free(ptr, 16);
+-
+-        ptr = cpu.zstd_read(ctx, info_block_len);
+-        const info_block_buffer = new Uint8Array(cpu.wasm_memory.buffer, ptr >>> 0, info_block_len);
+-        const info_block_obj = read_info_block(info_block_buffer);
+-        cpu.zstd_read_free(ptr, info_block_len);
+-
+-        let state_object = info_block_obj["state"];
+-        const buffer_infos = info_block_obj["buffer_infos"];
+-        const buffers = [];
+-
+-        let position = STATE_INFO_BLOCK_START + info_block_len;
+-
+-        for(const buffer_info of buffer_infos)
++        // WebAssembly memory cannot shrink. Reserve one input window and
++        // one scratch window instead of permanently growing by state.length.
++        const window_size = 1024 * 1024;
++        const ctx = cpu.zstd_create_ctx(2 * window_size);
++        const src = cpu.zstd_get_src_ptr(ctx) >>> 0;
++        const scratch = src + window_size;
++        let next = 0;
++        let available = 0;
++
++        function decode(dst, count)
+         {
+-            const front_padding = (position + 3 & ~3) - position;
+-            const CHUNK_SIZE = 1 * 1024 * 1024;
+-
+-            if(buffer_info.length > CHUNK_SIZE)
++            const refill = available === 0;
++            if(refill)
+             {
+-                const ptr = cpu.zstd_read(ctx, front_padding) >>> 0;
+-                cpu.zstd_read_free(ptr, front_padding);
++                available = Math.min(state.length - next, window_size);
++                if(!available) throw new StateLoadError("Truncated zstd state");
++                new Uint8Array(cpu.wasm_memory.buffer, src, available).set(state.subarray(next, next + available));
++                next += available;
++            }
 
 -                const buffer = new Uint8Array(buffer_info.length);
 -                buffers.push(buffer.buffer);
-+                const in_place = ram && ram["buffer_id"] === buffers.length &&
-+                    ram["__state_type__"] === "Uint8Array" &&
-+                    state_object[0] === cpu.mem8.length &&
-+                    buffer_info.length <= state_object[0] && !(buffer_info.length & 4095);
-+                const buffer = in_place ? cpu.mem8 : new Uint8Array(buffer_info.length);
-+                if(in_place)
++            const written = cpu.zstd_read_into(ctx, available, refill, dst, count);
++            if(written < 0) throw new StateLoadError("Invalid zstd state");
++            if(written < count) available = 0;
++            return written;
++        }
+
+-                let have = 0;
+-                while(have < buffer_info.length)
++        function read(length, guest = 0)
++        {
++            const result = guest ? null : new Uint8Array(length);
++            for(let have = 0; have < length;)
++            {
++                const count = Math.min(length - have, window_size);
++                const written = decode(guest ? guest + have : scratch, count);
++                if(!guest)
+                 {
+-                    const remaining = buffer_info.length - have;
+-                    dbg_assert(remaining >= 0);
+-                    const to_read = Math.min(remaining, CHUNK_SIZE);
+-
+-                    const ptr = cpu.zstd_read(ctx, to_read);
+-                    buffer.set(new Uint8Array(cpu.wasm_memory.buffer, ptr >>> 0, to_read), have);
+-                    cpu.zstd_read_free(ptr, to_read);
+-
+-                    have += to_read;
++                    result.set(new Uint8Array(cpu.wasm_memory.buffer, scratch, written), have);
+                 }
++                have += written;
+             }
+-            else
++            return result;
++        }
++
++        try
++        {
++            const header = read(16);
++            const info_block_len = read_state_header(header, false);
++            const total = new Uint32Array(header.buffer)[STATE_INDEX_TOTAL_LEN];
++            if(info_block_len < 0 || info_block_len > total - 16) throw new StateLoadError("Invalid info length");
++            const info = read_info_block(read(info_block_len));
++            const state_object = info["state"];
++            const buffers = [];
++            const ram = state_object[77];
++            let packed_size = 0;
++            let position = STATE_INFO_BLOCK_START + info_block_len;
++
++            for(const buffer_info of info["buffer_infos"])
+             {
+-                const ptr = cpu.zstd_read(ctx, front_padding + buffer_info.length);
+-                const offset = (ptr >>> 0) + front_padding;
+-                buffers.push(cpu.wasm_memory.buffer.slice(offset, offset + buffer_info.length));
+-                cpu.zstd_read_free(ptr, front_padding + buffer_info.length);
++                const padding = (4 - (position & 3)) & 3;
++                if(padding) read(padding);
++                const length = buffer_info.length;
++                if(!Number.isSafeInteger(length) || length < 0 || position + padding + length > total)
 +                {
-+                    packed_size = buffer_info.length;
-+                    state_object[77] = null;
++                    throw new StateLoadError("Invalid state buffer length");
 +                }
-+                buffers.push(in_place ? null : buffer.buffer);
++                // Format 6 stores packed RAM at CPU slot 77 and the bitmap
++                // at 78. Only the matching guest RAM may be written in place.
++                if(length > window_size && ram && ram["buffer_id"] === buffers.length &&
++                    ram["__state_type__"] === "Uint8Array" && state_object[0] === cpu.mem8.length &&
++                    length <= state_object[0] && !(length & 4095))
++                {
++                    read(length, cpu.mem8.byteOffset);
++                    packed_size = length;
++                    state_object[77] = null;
++                    buffers.push(null);
++                }
++                else
++                {
++                    buffers.push(read(length).buffer);
++                }
++                position += padding + length;
+             }
 
-                 let have = 0;
-                 while(have < buffer_info.length)
-@@ -301,7 +328,7 @@ export function restore_state(cpu, state)
+-            position += front_padding + buffer_info.length;
++            // Consume final alignment bytes and verify the frame trailer,
++            // even if the checksum straddles the last input window.
++            if(total - position > 3) throw new StateLoadError("Invalid state length");
++            if(total > position) read(total - position);
++            while(!cpu.zstd_finished(ctx))
++            {
++                if(decode(scratch, 1)) throw new StateLoadError("Unexpected state data");
++            }
++            if(next !== state.length) throw new StateLoadError("Trailing zstd data");
++            cpu.set_state(restore_buffers(state_object, buffers), packed_size);
++        }
++        finally
++        {
++            cpu.zstd_free_ctx(ctx);
          }
-
-         state_object = restore_buffers(state_object, buffers);
+-
+-        state_object = restore_buffers(state_object, buffers);
 -        cpu.set_state(state_object);
-+        cpu.set_state(state_object, packed_size);
-
-         cpu.zstd_free_ctx(ctx);
+-
+-        cpu.zstd_free_ctx(ctx);
      }
+     else
+     {
 diff --git a/src/vga.js b/src/vga.js
 index 9b90f645..54ae031e 100644
 --- a/src/vga.js

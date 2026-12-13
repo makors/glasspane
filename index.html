@@ -445,7 +445,7 @@
   </div>
 </div>
 
-<script src="assets/v86/libv86.js?v=20261213-disk1"></script>
+<script src="assets/v86/libv86.js?v=20261213-stream1"></script>
 <script>
 'use strict';
 
@@ -561,7 +561,7 @@ function createEmulator() {
   const memoryMiB = stateMemoryMiB || Number(params.get('ram') || 1024);
   memorySizeBytes = memoryMiB * 1024 * 1024;
   const options = Object.assign({
-    wasm_path: 'assets/v86/v86.wasm?v=20261213-jit3072',
+    wasm_path: 'assets/v86/v86.wasm?v=20261213-stream1',
     memory_size: memorySizeBytes,
     vga_memory_size: 8 * 1024 * 1024,
     screen_container: screenContainer,

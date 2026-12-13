@@ -54,11 +54,18 @@ Useful development modes:
 
 ## Check saved states and input
 
-Large compressed snapshots restore packed pages directly into guest RAM.
+v86 reads compressed snapshots through a 1 MiB input window in WebAssembly
+and decompresses large packed memory buffers directly into guest RAM.
 v86 expands the pages backwards to avoid a second RAM-sized buffer. When
 saving, v86 writes runs of nonzero pages directly to the snapshot buffer. Run
 `node scripts/test-restore.cjs` with `zstd` on PATH to check raw and compressed
-states, overlapping copies, zero pages, and WebAssembly memory growth.
+states, overlapping copies, zero pages, truncated input, and WebAssembly memory growth.
+
+To measure a local Windows snapshot, run `node scripts/benchmark-state.cjs --save`
+with Node.js 24 or newer. This reports restore time, process peak RSS, a SHA-256
+hash of guest RAM, and in-memory save time without starting Windows or changing
+the saved state. Run each comparison in a fresh process on the same image.
+The measurements exclude browser rendering, network transfer, and upload.
 
 Run `node scripts/test-disk.cjs` to check partial reads, writes spanning
 chunks, eviction, and restoring an older snapshot with a warm disk cache.
