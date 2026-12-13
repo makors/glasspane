@@ -13,9 +13,12 @@ const { values: args } = parseArgs({
     profile: { type: 'string' },
     trace: { type: 'string' },
     cache: { type: 'string' },
+    'jit-pages': { type: 'string', default: '1' },
     'compact-loops': { type: 'boolean' },
   },
 });
+if (!['1', '2', '3'].includes(args['jit-pages'])) throw Error('Use --jit-pages 1, 2 or 3');
+const jitPages = Number(args['jit-pages']);
 const root = path.resolve(args.root);
 const budget = Number(args.millions) * 1e6;
 if (
@@ -92,6 +95,7 @@ machine.add_listener('emulator-ready', async () => {
     await machine.restore_state(input);
     cpu = machine.v86.cpu;
     counter = cpu.instruction_counter[0];
+    cpu.set_jit_config(1, jitPages);
     // JIT setting 3 limits duplicated blocks in multi-entry loops.
     if (args['compact-loops']) cpu.set_jit_config(3, 0);
     const start = now();
@@ -222,6 +226,7 @@ async function trial(cache, prepareMs) {
     guestMs: Math.round(clock()),
     wallMs,
     cpuMs: Math.round((usage.user + usage.system) / 1000),
+    jitPages,
     compactLoops: !!args['compact-loops'],
     prepareMs,
     cache: cache?.stats,

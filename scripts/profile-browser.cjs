@@ -8,9 +8,12 @@ const { values: args } = parseArgs({
     mode: { type: 'string', default: 'start' },
     seconds: { type: 'string', default: '120' },
     capture: { type: 'boolean' },
+    'jit-pages': { type: 'string', default: '1' },
     'compact-loops': { type: 'boolean' },
   },
 });
+if (!['1', '2', '3'].includes(args['jit-pages'])) throw Error('Use --jit-pages 1, 2 or 3');
+const jitPages = Number(args['jit-pages']);
 const url = new URL(args.url);
 if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.protocol !== 'http:')
   throw Error('Use a local Glasspane server');
@@ -18,7 +21,7 @@ const timeout = Number(args.seconds) * 1000;
 if (!Number.isSafeInteger(timeout) || timeout < 1000) throw Error('Invalid timeout');
 if (!['start', 'compare', 'quiet'].includes(args.mode) || (args.capture && args.mode !== 'quiet'))
   throw Error('Choose start, compare or quiet. Only quiet accepts --capture.');
-url.search = '?autostart=1';
+url.search = '?autostart=1&jitpages=' + jitPages;
 if (args.capture) url.searchParams.set('dev', '1');
 if (args['compact-loops']) url.searchParams.set('compact', '1');
 
@@ -28,7 +31,11 @@ async function open(browser) {
   const start = Date.now();
   await page.goto(url.href, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.glasspaneMetrics?.().running, null, { timeout: 120000 });
-  const image = await page.evaluate(() => bootConfig.manifest.image_id);
+  const { image, pages } = await page.evaluate(() => ({
+    image: bootConfig.manifest.image_id,
+    pages: emulator.v86.cpu.wm.exports.get_jit_config(1),
+  }));
+  if (pages !== jitPages) throw Error(`Requested ${jitPages} JIT pages, got ${pages}`);
   const bootMs = Date.now() - start;
   return { page, image, bootMs };
 }
@@ -36,26 +43,28 @@ async function open(browser) {
 async function startTrial(browser, trace) {
   const { page, image, bootMs } = await open(browser);
   try {
-    if (trace)
-      await page.evaluate(() => {
-        const cpu = emulator.v86.cpu;
-        const compile = cpu.codegen_finalize.bind(cpu);
-        window.compilations = [];
-        cpu.codegen_finalize = (slot, addr, flags, ptr, len) => {
-          if (compilations.length < 240) {
-            const bytes = new Uint8Array(cpu.wasm_memory.buffer, ptr >>> 0, len);
-            compilations.push(
-              crypto.subtle.digest('SHA-256', bytes).then((hash) => ({
-                page: addr >>> 0,
-                digest: Array.from(new Uint8Array(hash), (b) =>
-                  b.toString(16).padStart(2, '0'),
-                ).join(''),
-              })),
-            );
-          }
-          return compile(slot, addr, flags, ptr, len);
-        };
-      });
+    await page.evaluate((trace) => {
+      const cpu = emulator.v86.cpu;
+      const compile = cpu.codegen_finalize.bind(cpu);
+      window.compilations = [];
+      window.jitStats = { modules: 0, codeBytes: 0 };
+      cpu.codegen_finalize = (slot, addr, flags, ptr, len) => {
+        jitStats.modules++;
+        jitStats.codeBytes += len;
+        if (trace && compilations.length < 240) {
+          const bytes = new Uint8Array(cpu.wasm_memory.buffer, ptr >>> 0, len);
+          compilations.push(
+            crypto.subtle.digest('SHA-256', bytes).then((hash) => ({
+              page: addr >>> 0,
+              digest: Array.from(new Uint8Array(hash), (b) =>
+                b.toString(16).padStart(2, '0'),
+              ).join(''),
+            })),
+          );
+        }
+        return compile(slot, addr, flags, ptr, len);
+      };
+    }, trace);
     const start = Date.now();
     await page.keyboard.press('Control+Escape', { delay: 80 });
     // Default 1024x768 English Windows 10 image. Require a dark Start panel
@@ -76,9 +85,9 @@ async function startTrial(browser, trace) {
       { timeout, polling: 150 },
     );
     const startMs = Date.now() - start;
-    const metrics = await page.evaluate(() => glasspaneMetrics());
+    const metrics = await page.evaluate(() => ({ ...glasspaneMetrics(), ...jitStats }));
     console.log(
-      JSON.stringify({ image, bootMs, startMs, compactLoops: !!args['compact-loops'], metrics }),
+      JSON.stringify({ image, bootMs, startMs, jitPages, compactLoops: !!args['compact-loops'], metrics }),
     );
     if (trace) {
       await page.waitForFunction(() => compilations.length >= 240, null, { timeout });

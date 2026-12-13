@@ -44,6 +44,7 @@ Useful development modes:
 - `?iso=1` boots the installer ISO directly as a compatibility test.
 - `?ram=768` changes guest RAM in MiB when no saved-state memory size is recorded; `?nostate=1` or `?fresh=1` boots without the saved state as a recovery escape hatch.
 - `?dev=1` exposes the save-state control.
+- `?jitpages=3` restores v86's original limit of three guest code pages per compiled module. Glasspane defaults to one page to reduce compilation work while opening apps. Workloads that jump frequently between pages may benefit from a larger limit. Valid values are 1, 2 and 3.
 - `?compact=1` limits duplication of loop bodies during JIT compilation. This experimental mode can reduce compiler CPU use. Its effect on application latency varies.
 - `?autostart=1` starts the VM immediately without waiting for the Start button.
 
@@ -127,12 +128,17 @@ instructions per second, fixes the clock and random seed, waits for pending
 disk reads and completes JIT compilation between CPU slices. The Start trial
 injects Ctrl+Escape. It stops at the first slice boundary after the instruction
 budget or 30 seconds of accumulated guest idle time. Use `--root DIR` to select
-another image tree. The bundled emulator stays the same. To experiment with
-smaller JIT modules, pass `--compact-loops` to prevent the compiler from
-duplicating multi-entry loops. This switch only affects the profiler process.
+another image tree. The bundled emulator stays the same. Both profilers
+accept `--jit-pages 1`, `2` or `3` with the same default as Glasspane.
+The profile test boots a small 32-bit program that branches across a page
+boundary and checks that the one-page and three-page settings produce
+the same final guest RAM. Use `--compact-loops` to also limit duplication
+of loop bodies with multiple entry points.
 
-Compare the instruction count, RAM hash and trace hash before comparing
-timings. Host timings and sample counts still vary. `cpuMs` includes other
+Check the instruction count, RAM hash and trace hash across repeats of
+the same configuration. Changing JIT settings can change where a CPU slice
+ends and when Windows receives interrupts, so hashes can differ between
+configurations. Host timings and sample counts still vary. `cpuMs` includes other
 threads in the Node process, including background compilation, so it can
 exceed `wallMs`. `--profile` produces a V8
 CPU profile plus approximate self-sample counts based on function names.
@@ -168,8 +174,10 @@ Use `--url http://127.0.0.1:PORT/` for a different local server. Start measures
 time until the default 1024×768 Windows 10 desktop displays a dark Start panel
 with rendered text. Compare repeats this in two fresh contexts and counts
 exact matches among the first 240 observed modules. Hashing adds overhead,
-so use Start for latency measurements. Pass `--compact-loops` to run the
-browser with `?compact=1` and compare against the default.
+so use Start for latency measurements. Start reports the module count and
+total generated WebAssembly bytes from just before the keypress until the
+panel appears. Use `--jit-pages 3` for the original page limit.
+Pass `--compact-loops` to run the browser with `?compact=1` and compare against the default.
 
 Quiet reports sampled CPU halt time and disk activity every 15 seconds.
 Four consecutive windows need at least 100 samples each, at least 55% halted,

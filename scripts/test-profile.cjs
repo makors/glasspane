@@ -9,7 +9,24 @@ const { V86 } = require('../assets/v86/libv86.js');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'glasspane-profile-'));
 const asset = (name) => path.join(__dirname, '../assets/v86', name);
 const disk = Buffer.alloc(1 << 20);
-disk.set([0x40, 0xeb, 0xfd]); // inc ax / jmp short -3
+// Enter 32-bit protected mode and sum 1..800000 across two code pages.
+// Only the correct result reaches HLT. A bad sum spins until the budget expires.
+disk.set(Buffer.from([
+  'fa31c08ed88ec0',             // cli; xor ax,ax; mov ds,ax; mov es,ax
+  'be5d7cbf0080b91200f3a4',     // copy 18 bytes from 0x7c5d to 0x8000
+  '0f0116407c0f20c00c010f22c0', // lgdt [0x7c40]; set CR0.PE
+  'ea467c0800',                 // far jump to 8:0x7c46
+  '00000000',                   // alignment
+  '0000000000000000',           // null descriptor
+  'ffff0000009acf00',           // flat 32-bit code
+  'ffff00000092cf00',           // flat 32-bit data
+  '1700287c0000',               // GDTR
+  '66b810008ed88ec0',           // mov ax,16; mov ds,ax; mov es,ax
+  '31c031d2b900350c00',         // zero eax and edx; mov ecx,800000
+  '40e9a3030000',               // 0x7c57: inc eax; jmp 0x8000
+  '01c2490f854efcffff',         // 0x8000: add edx,eax; dec ecx; jnz 0x7c57
+  '81fa809a828175fef4',         // cmp edx,0x81829a80; jne $; hlt
+].join(''), 'hex'));
 disk.set([0x55, 0xaa], 510);
 fs.mkdirSync(path.join(dir, 'images'));
 const image = {
@@ -51,7 +68,7 @@ function run(...more) {
       '--scenario',
       'idle',
       '--millions',
-      '8',
+      '16',
       '--cache',
       path.join(dir, 'cache'),
       ...more,
@@ -81,16 +98,26 @@ vm.add_listener('emulator-ready', async () => {
     assert.equal(cold.instructions, warm.instructions);
     assert.deepEqual(cold.busiestSpaceSlices, warm.busiestSpaceSlices);
     assert(cold.addressSpaces >= 1);
-    const compact = run('--compact-loops');
-    assert(compact.compactLoops);
-    assert(compact.modules > 0);
     const cache = path.join(dir, 'cache');
     const folder = path.join(cache, fs.readdirSync(cache)[0]);
     fs.writeFileSync(path.join(folder, fs.readdirSync(folder)[0]), 'corrupt');
     const fallback = run();
     assert.equal(fallback.cache.rejected, 1);
     assert.equal(fallback.ramSha256, cold.ramSha256);
-    console.log('Deterministic replay, persistent module reuse and cache rejection passed');
+    assert.equal(cold.jitPages, 1);
+    assert(cold.haltedSlices > 0 && cold.instructions < 16e6);
+    const original = run('--jit-pages', '3');
+    assert.equal(original.jitPages, 3);
+    assert.equal(original.instructions, cold.instructions);
+    assert.equal(original.ramSha256, cold.ramSha256);
+    assert.notEqual(original.traceSha256, cold.traceSha256);
+    const compact = run('--compact-loops');
+    assert.equal(compact.instructions, cold.instructions);
+    assert.equal(compact.ramSha256, cold.ramSha256);
+    assert.equal(compact.jitPages, 1);
+    assert(compact.compactLoops);
+    assert(compact.modules > 0);
+    console.log('Cross-page replay, persistent module reuse and cache rejection passed');
   } finally {
     await vm.destroy();
     fs.rmSync(dir, { recursive: true, force: true });
