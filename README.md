@@ -47,6 +47,30 @@ Useful development modes:
 - `?compact=1` limits duplication of loop bodies during JIT compilation. This experimental mode can reduce compiler CPU use. Its effect on application latency varies.
 - `?autostart=1` starts the VM immediately without waiting for the Start button.
 
+## Open directly into an app
+
+Open `?dev=1`, launch the app inside Windows, and leave it focused. Choose
+**Save state** and wait for the upload to finish. To keep the installed
+desktop as the default and add a second starting point, run
+
+```sh
+scripts/install-state.sh --checkpoint notepad
+```
+
+Open `?autostart=1&checkpoint=notepad` to resume that session. Each new tab
+starts from the same saved state. Changes stay in that tab unless saved
+again. The upload slot is shared by all saves, so copy the raw file and
+its adjacent `.meta.json` first if you need to keep a previous upload.
+Use `--source path/to/copy.bin` to install a raw copy with matching metadata.
+
+A checkpoint includes a full memory snapshot and pending disk writes.
+It shares the packaged disk chunks with the default desktop. Keep these
+files private. Repackaging the disk resets the checkpoint list, so capture
+new checkpoints for the new disk and remove obsolete
+`images/win10/checkpoint-*.bin.zst` files when no longer needed.
+`?fresh=1` and `?nostate=1` bypass all snapshots. Run
+`python3 scripts/test-checkpoint.py` to check installation without Windows.
+
 ## Notes
 
 - Windows 10 is 32-bit because v86 emulates a 32-bit x86 CPU.

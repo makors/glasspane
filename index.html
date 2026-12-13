@@ -524,7 +524,23 @@ async function loadManifest() {
 
   try {
     const response = await fetch('images/manifest.json', { cache: 'no-store' });
-    if(response.ok) return { type: 'disk', manifest: await response.json() };
+    if(response.ok) {
+      const manifest = await response.json();
+      if(params.has('checkpoint') && !params.has('fresh') && !params.has('nostate')) {
+        const name = params.get('checkpoint');
+        const saved = manifest.checkpoints?.[name];
+        if(!/^[a-z0-9][a-z0-9-]{0,47}$/.test(name) || !manifest.image_id ||
+           saved?.image_id !== manifest.image_id || !saved.memory_size ||
+           saved.state_url !== `images/win10/checkpoint-${name}.bin.zst`) {
+          return { type: 'missing', error: 'Checkpoint unavailable for this disk image.' };
+        }
+        manifest.state_url = saved.state_url;
+        manifest.state_compressed_bytes = saved.state_compressed_bytes;
+        manifest.memory_size = saved.memory_size;
+        manifest.name += ' · ' + name;
+      }
+      return { type: 'disk', manifest };
+    }
   } catch(_) {}
 
   return { type: 'missing' };
@@ -717,7 +733,7 @@ async function boot() {
 
   if(bootConfig.type === 'missing') {
     setPhase('idle');
-    setStatus('No Windows disk image found. Build one locally, or open ?iso=1 to test the installer ISO.', true);
+    setStatus(bootConfig.error || 'No Windows disk image found. Build one locally, or open ?iso=1 to test the installer ISO.', true);
     return;
   }
 
@@ -968,7 +984,7 @@ setInterval(updateStats, 1000);
   } else if(bootConfig.type === 'iso') {
     setStatus('Installer ISO mode selected.');
   } else {
-    setStatus('No generated Windows image found yet.', true);
+    setStatus(bootConfig.error || 'No generated Windows image found yet.', true);
   }
 
   if(new URLSearchParams(location.search).has('autostart')) boot();
