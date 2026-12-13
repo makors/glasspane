@@ -44,6 +44,7 @@ Useful development modes:
 - `?iso=1` boots the installer ISO directly as a compatibility test.
 - `?ram=768` changes guest RAM in MiB when no saved-state memory size is recorded; `?nostate=1` or `?fresh=1` boots without the saved state as a recovery escape hatch.
 - `?dev=1` exposes the save-state control.
+- `?compact=1` limits duplication of loop bodies during JIT compilation. This experimental mode can reduce compiler CPU use. Its effect on application latency varies.
 - `?autostart=1` starts the VM immediately without waiting for the Start button.
 
 ## Notes
@@ -143,7 +144,8 @@ Use `--url http://127.0.0.1:PORT/` for a different local server. Start measures
 time until the default 1024×768 Windows 10 desktop displays a dark Start panel
 with rendered text. Compare repeats this in two fresh contexts and counts
 exact matches among the first 240 observed modules. Hashing adds overhead,
-so use Start for latency measurements.
+so use Start for latency measurements. Pass `--compact-loops` to run the
+browser with `?compact=1` and compare against the default.
 
 Quiet reports sampled CPU halt time and disk activity every 15 seconds.
 Four consecutive windows need at least 100 samples each, at least 55% halted,

@@ -8,6 +8,7 @@ const { values: args } = parseArgs({
     mode: { type: 'string', default: 'start' },
     seconds: { type: 'string', default: '120' },
     capture: { type: 'boolean' },
+    'compact-loops': { type: 'boolean' },
   },
 });
 const url = new URL(args.url);
@@ -19,6 +20,7 @@ if (!['start', 'compare', 'quiet'].includes(args.mode) || (args.capture && args.
   throw Error('Choose start, compare or quiet. Only quiet accepts --capture.');
 url.search = '?autostart=1';
 if (args.capture) url.searchParams.set('dev', '1');
+if (args['compact-loops']) url.searchParams.set('compact', '1');
 
 async function open(browser) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
@@ -57,7 +59,7 @@ async function startTrial(browser, trace) {
     const start = Date.now();
     await page.keyboard.press('Control+Escape', { delay: 80 });
     // Default 1024x768 English Windows 10 image. Require a dark Start panel
-    // plus rendered menu text, not just cursor movement or an empty rectangle.
+    // plus rendered menu text to filter out cursor movement and empty panels.
     await page.waitForFunction(
       () => {
         const canvas = document.querySelector('canvas');
@@ -75,7 +77,9 @@ async function startTrial(browser, trace) {
     );
     const startMs = Date.now() - start;
     const metrics = await page.evaluate(() => glasspaneMetrics());
-    console.log(JSON.stringify({ image, bootMs, startMs, metrics }));
+    console.log(
+      JSON.stringify({ image, bootMs, startMs, compactLoops: !!args['compact-loops'], metrics }),
+    );
     if (trace) {
       await page.waitForFunction(() => compilations.length >= 240, null, { timeout });
       return { image, modules: await page.evaluate(() => Promise.all(compilations)) };
@@ -139,7 +143,7 @@ async function quietTrial(browser) {
       console.log(JSON.stringify({ quiet: true, captured: !!args.capture }));
       return;
     }
-    // Keep the guest display awake, outside the measured I/O window.
+    // Keep the guest display awake between samples.
     await page.mouse.move(700 + (Math.floor((Date.now() - start) / 15000) % 9), 460);
   }
   console.log(JSON.stringify({ quiet: false, captured: false }));

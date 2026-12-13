@@ -663,6 +663,9 @@ function createEmulator() {
   });
 
   emulator.add_listener('emulator-ready', () => {
+    // Setting 3 caps block duplication in loops with multiple entry points.
+    // Smaller modules can reduce compiler CPU time at the cost of more branches.
+    if(params.get('compact') === '1') emulator.v86.cpu.set_jit_config(3, 0);
     startedAt = performance.now();
     enterRunning();
   });

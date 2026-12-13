@@ -81,6 +81,9 @@ vm.add_listener('emulator-ready', async () => {
     assert.equal(cold.instructions, warm.instructions);
     assert.deepEqual(cold.busiestSpaceSlices, warm.busiestSpaceSlices);
     assert(cold.addressSpaces >= 1);
+    const compact = run('--compact-loops');
+    assert(compact.compactLoops);
+    assert(compact.modules > 0);
     const cache = path.join(dir, 'cache');
     const folder = path.join(cache, fs.readdirSync(cache)[0]);
     fs.writeFileSync(path.join(folder, fs.readdirSync(folder)[0]), 'corrupt');
