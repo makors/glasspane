@@ -54,6 +54,9 @@ saving, v86 writes runs of nonzero pages directly to the snapshot buffer. Run
 `node scripts/test-restore.cjs` with `zstd` on PATH to check raw and compressed
 states, overlapping copies, zero pages, and WebAssembly memory growth.
 
+Run `node scripts/test-disk.cjs` to check partial reads, writes spanning
+chunks, eviction, and restoring an older snapshot with a warm disk cache.
+
 Run `node scripts/test-input.cjs` after updating v86. This exercises the bundled
 emulator's PS/2 command, status and data ports before and after restoring a
 snapshot. It uses a blank in-memory disk and needs no Windows image. Each

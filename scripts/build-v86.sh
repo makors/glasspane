@@ -48,4 +48,5 @@ nix shell nixpkgs#openjdk nixpkgs#llvmPackages.clang-unwrapped -c make build/lib
 cp build/libv86.js build/v86.wasm "$ROOT/assets/v86/"
 node "$ROOT/scripts/test-input.cjs"
 node "$ROOT/scripts/test-restore.cjs"
+node "$ROOT/scripts/test-disk.cjs"
 printf '[glasspane] built JavaScript and WebAssembly from v86 %s\n' "$V86_COMMIT"

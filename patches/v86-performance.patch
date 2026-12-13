@@ -68,28 +68,28 @@ index d65bd6ca..b2752fd4 100644
  V86.prototype.get_bzimage_initrd_from_filesystem = function(filesystem)
  {
 diff --git a/src/buffer.js b/src/buffer.js
-index 828797f1..8ccb6572 100644
+index 828797f1..cf9e630e 100644
 --- a/src/buffer.js
 +++ b/src/buffer.js
 @@ -5,6 +5,8 @@ import { dbg_assert, dbg_log } from "./log.js";
  // The smallest size the emulated hardware can emit
  const BLOCK_SIZE = 256;
- 
+
 +const PARTFILE_CACHE_SIZE = 256 * 1024 * 1024;
 +
  const ASYNC_SAFE = false;
- 
+
  /**
 @@ -274,6 +276,7 @@ AsyncXHRBuffer.prototype.set = function(start, data, fn)
- 
+
      var start_block = start / BLOCK_SIZE;
      var block_count = len / BLOCK_SIZE;
 +    let stored_data;
- 
+
      for(var i = 0; i < block_count; i++)
      {
 @@ -281,7 +284,8 @@ AsyncXHRBuffer.prototype.set = function(start, data, fn)
- 
+
          if(block === undefined)
          {
 -            const data_slice = data.slice(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
@@ -106,31 +106,75 @@ index 828797f1..8ccb6572 100644
 +export function AsyncXHRPartfileBuffer(filename, size, fixed_chunk_size, partfile_alt_format, zstd_decompress, cache_size)
  {
      const parts = filename.match(/\.[^\.]+(\.zst)?$/);
- 
+
 @@ -436,6 +440,9 @@ export function AsyncXHRPartfileBuffer(filename, size, fixed_chunk_size, partfil
- 
+
      this.cache_reads = !!fixed_chunk_size; // TODO: could also be useful in other cases (needs testing)
- 
+
 +    this.chunk_cache = new Map();
 +    this.cache_size = cache_size || PARTFILE_CACHE_SIZE;
 +
      this.onload = undefined;
      this.onprogress = undefined;
  }
-@@ -524,8 +531,8 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
+@@ -484,8 +491,16 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
+         const m_offset = offset - start_index * this.fixed_chunk_size;
+         dbg_assert(m_offset >= 0);
+         const total_count = Math.ceil((m_offset + len) / this.fixed_chunk_size);
+-        const blocks = new Uint8Array(total_count * this.fixed_chunk_size);
++        // Allocate only the requested sectors, even on a one-sector miss.
++        const result = new Uint8Array(len);
+         let finished = 0;
++        const collect = (block, index) => {
++            const relative = index * this.fixed_chunk_size - m_offset;
++            const start = Math.max(0, -relative);
++            const end = Math.min(this.fixed_chunk_size, len - relative);
++            result.set(block.subarray(start, end), relative + start);
++            if(++finished === total_count) fn(result);
++        };
+
+         for(let i = 0; i < total_count; i++)
+         {
+@@ -499,17 +514,10 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
+                 :
+                     this.basename + offset + "-" + (offset + this.fixed_chunk_size) + this.extension;
+
+-            // XXX: unnecessary allocation
+-            const block = this.get_from_cache(offset, this.fixed_chunk_size);
+-
++            const block = this.chunk_cache_get(start_index + i);
+             if(block)
+             {
+-                blocks.set(block, i * this.fixed_chunk_size);
+-                finished++;
+-                if(finished === total_count)
+-                {
+-                    fn(blocks.subarray(m_offset, m_offset + len));
+-                }
++                collect(block, i);
+             }
+             else
+             {
+@@ -524,14 +532,8 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
                              block = new Uint8Array(decompressed);
                          }
- 
+
 -                        blocks.set(block, i * this.fixed_chunk_size);
                          this.handle_read((start_index + i) * this.fixed_chunk_size, this.fixed_chunk_size|0, block);
-+                        blocks.set(block, i * this.fixed_chunk_size);
- 
-                         finished++;
-                         if(finished === total_count)
-@@ -555,10 +562,119 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
+-
+-                        finished++;
+-                        if(finished === total_count)
+-                        {
+-                            fn(blocks.subarray(m_offset, m_offset + len));
+-                        }
++                        collect(block, i);
+                     }.bind(this),
+                     signal: options?.signal,
+                 });
+@@ -555,13 +557,122 @@ AsyncXHRPartfileBuffer.prototype.get = function(offset, len, fn, options)
      }
  };
- 
+
 -AsyncXHRPartfileBuffer.prototype.get_from_cache = AsyncXHRBuffer.prototype.get_from_cache;
 +AsyncXHRPartfileBuffer.prototype.chunk_cache_get = function(index)
 +{
@@ -169,60 +213,57 @@ index 828797f1..8ccb6572 100644
 +        return AsyncXHRBuffer.prototype.get_from_cache.call(this, offset, len);
 +    }
 +
-+    if(len === BLOCK_SIZE)
-+    {
-+        const write_block = this.block_cache.get(offset / BLOCK_SIZE);
-+        if(write_block)
-+        {
-+            return write_block;
-+        }
-+
-+        const chunk_index = Math.floor(offset / this.fixed_chunk_size);
-+        const chunk = this.chunk_cache_get(chunk_index);
-+        if(!chunk)
-+        {
-+            return;
-+        }
-+
-+        const chunk_offset = offset - chunk_index * this.fixed_chunk_size;
-+        return chunk.subarray(chunk_offset, chunk_offset + BLOCK_SIZE);
-+    }
-+
-+    const result = new Uint8Array(len);
 +    const end = offset + len;
-+    let current_chunk_index = -1;
-+    let chunk;
-+
-+    for(let position = offset; position < end; position += BLOCK_SIZE)
++    let result;
++    for(let position = offset; position < end;)
 +    {
-+        const write_block = this.block_cache.get(position / BLOCK_SIZE);
-+        if(write_block)
++        const index = Math.floor(position / this.fixed_chunk_size);
++        const chunk = this.chunk_cache_get(index);
++        const start = position - index * this.fixed_chunk_size;
++        const count = Math.min(end - position, this.fixed_chunk_size - start);
++        if(chunk)
 +        {
-+            result.set(write_block, position - offset);
-+            continue;
++            if(count === len) return chunk.slice(start, start + len);
++            if(!result) result = new Uint8Array(len);
++            result.set(chunk.subarray(start, start + count), position - offset);
 +        }
-+
-+        const chunk_index = Math.floor(position / this.fixed_chunk_size);
-+        if(chunk_index !== current_chunk_index)
++        else
 +        {
-+            current_chunk_index = chunk_index;
-+            chunk = this.chunk_cache_get(chunk_index);
++            // An evicted chunk can still be fully covered by sparse writes.
++            for(let i = 0; i < count; i += BLOCK_SIZE)
++            {
++                const block = this.block_cache.get((position + i) / BLOCK_SIZE);
++                if(!block) return;
++                if(!result) result = new Uint8Array(len);
++                result.set(block, position + i - offset);
++            }
 +        }
-+        if(!chunk)
-+        {
-+            return;
-+        }
-+
-+        const chunk_offset = position - chunk_index * this.fixed_chunk_size;
-+        result.set(chunk.subarray(chunk_offset, chunk_offset + BLOCK_SIZE), position - offset);
++        position += count;
 +    }
-+
 +    return result;
 +};
 +
  AsyncXHRPartfileBuffer.prototype.get_and_cache = AsyncXHRBuffer.prototype.get_and_cache;
- AsyncXHRPartfileBuffer.prototype.set = AsyncXHRBuffer.prototype.set;
+-AsyncXHRPartfileBuffer.prototype.set = AsyncXHRBuffer.prototype.set;
 -AsyncXHRPartfileBuffer.prototype.handle_read = AsyncXHRBuffer.prototype.handle_read;
++AsyncXHRPartfileBuffer.prototype.set = function(offset, data, fn)
++{
++    // Mirror writes in resident chunks so a cache hit needs one bulk copy.
++    // The sparse overlay remains authoritative after eviction or restore.
++    if(this.fixed_chunk_size)
++    {
++        for(let i = 0; i < data.length;)
++        {
++            const index = Math.floor((offset + i) / this.fixed_chunk_size);
++            const chunk = this.chunk_cache.get(index);
++            const start = offset + i - index * this.fixed_chunk_size;
++            const count = Math.min(data.length - i, this.fixed_chunk_size - start);
++            if(chunk) chunk.set(data.subarray(i, i + count), start);
++            i += count;
++        }
++    }
++    AsyncXHRBuffer.prototype.set.call(this, offset, data, fn);
++};
 +
 +AsyncXHRPartfileBuffer.prototype.handle_read = function(offset, len, block)
 +{
@@ -235,7 +276,7 @@ index 828797f1..8ccb6572 100644
 +    const start_block = offset / BLOCK_SIZE;
 +    const block_count = len / BLOCK_SIZE;
 +
-+    for(let i = 0; i < block_count; i++)
++    for(let i = 0; this.block_cache.size && i < block_count; i++)
 +    {
 +        const cached_write = this.block_cache.get(start_block + i);
 +        if(cached_write)
@@ -248,9 +289,17 @@ index 828797f1..8ccb6572 100644
 +};
  //AsyncXHRPartfileBuffer.prototype.get_block_cache = AsyncXHRBuffer.prototype.get_block_cache;
  AsyncXHRPartfileBuffer.prototype.get_state = AsyncXHRBuffer.prototype.get_state;
- AsyncXHRPartfileBuffer.prototype.set_state = AsyncXHRBuffer.prototype.set_state;
-@@ -778,7 +894,7 @@ export function buffer_from_object(obj, zstd_decompress_worker)
- 
+-AsyncXHRPartfileBuffer.prototype.set_state = AsyncXHRBuffer.prototype.set_state;
++AsyncXHRPartfileBuffer.prototype.set_state = function(state)
++{
++    this.chunk_cache.clear();
++    AsyncXHRBuffer.prototype.set_state.call(this, state);
++};
+
+ /**
+  * Synchronous access to File, loading blocks from the input type=file
+@@ -778,7 +889,7 @@ export function buffer_from_object(obj, zstd_decompress_worker)
+
          if(obj.use_parts)
          {
 -            return new AsyncXHRPartfileBuffer(obj.url, obj.size, obj.fixed_chunk_size, false, zstd_decompress_worker);
