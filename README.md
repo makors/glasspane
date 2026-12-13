@@ -82,3 +82,74 @@ handlers. The Windows VMware mouse driver uses the existing 0x5658 interface.
 For an end-to-end check, restore the desktop, move over the display, click the
 Recycle Bin once and press Down. The selection should move to the next icon.
 Use Win+R to check text entry once the shell has finished loading.
+
+## Profile runtime performance
+
+Run the offline profiler in a fresh Node.js 24 process for each trial. It reads
+the installed image without modifying the disk or running the browser.
+Use a private directory under `build/` for profiles, traces and cached code.
+Generated modules can contain material from guest memory.
+
+```sh
+mkdir -p build/profile
+node scripts/profile-runtime.cjs --scenario idle --millions 220 --profile build/profile/idle.cpuprofile
+node scripts/profile-runtime.cjs --scenario start --millions 220 --profile build/profile/start.cpuprofile
+node scripts/test-profile.cjs
+```
+
+The harness restores the same snapshot, drives v86 at a virtual 50 million
+instructions per second, fixes the clock and random seed, waits for pending
+disk reads and completes JIT compilation between CPU slices. The Start trial
+injects Ctrl+Escape. It stops at the first slice boundary after the instruction
+budget or 30 seconds of accumulated guest idle time. Use `--root DIR` to select
+another image tree. The bundled emulator stays the same. To experiment with
+smaller JIT modules, pass `--compact-loops` to prevent the compiler from
+duplicating multi-entry loops. This switch only affects the profiler process.
+
+Compare the instruction count, RAM hash and trace hash before comparing
+timings. Host timings and sample counts still vary. `cpuMs` includes other
+threads in the Node process, including background compilation, so it can
+exceed `wallMs`. `--profile` produces a V8
+CPU profile plus approximate self-sample counts based on function names.
+Inlined work can appear under dispatch or other. The idle trial measures
+Windows background work in aggregate. The harness also counts CPU slices ending in user mode or a halt and
+groups slices by guest address space. These samples cannot identify
+individual Windows processes or measure exact per-process CPU time.
+`--trace FILE` records physical page addresses, flags, module sizes and hashes.
+
+For the experimental persistent cache, repeat the same command twice with
+`--cache build/profile/modules`. Each snapshot and WASM build gets a separate
+folder with up to 32 MiB of generated modules. The second run precompiles
+those modules, then checks their bytes against newly generated v86 output
+before instantiating them. v86 still analyzes and translates guest code.
+Include `prepareMs` alongside `wallMs` when judging cache performance.
+The browser does not load this cache.
+
+### Measure a real desktop
+
+Start `serve.py` in a separate terminal. The optional browser harness uses a
+local Chromium executable and Playwright Core. Keep its dependencies in the
+ignored build directory.
+
+```sh
+npm install --prefix build/browser-tools --no-save playwright-core@1.66.0
+export NODE_PATH="$PWD/build/browser-tools/node_modules"
+node scripts/profile-browser.cjs --chromium "$(command -v chromium)" --mode start
+node scripts/profile-browser.cjs --chromium "$(command -v chromium)" --mode compare
+node scripts/profile-browser.cjs --chromium "$(command -v chromium)" --mode quiet --seconds 120
+```
+
+Use `--url http://127.0.0.1:PORT/` for a different local server. Start measures
+time until the default 1024×768 Windows 10 desktop displays a dark Start panel
+with rendered text. Compare repeats this in two fresh contexts and counts
+exact matches among the first 240 observed modules. Hashing adds overhead,
+so use Start for latency measurements.
+
+Quiet reports sampled CPU halt time and disk activity every 15 seconds.
+Four consecutive windows need at least 100 samples each, at least 55% halted,
+no pending reads, at most five reads and at most ten writes per window.
+For a **staging server only**, add `--capture` to save a nonblank candidate
+through that server's normal upload endpoint. This replaces its previous
+raw save. It leaves the installed compressed image untouched. A timeout
+without a qualifying window exits with code 2 when capturing. Verify the
+desktop and benchmark the candidate before installing it on the main server.
