@@ -445,7 +445,7 @@
   </div>
 </div>
 
-<script src="assets/v86/libv86.js?v=20261201-pcimatch1"></script>
+<script src="assets/v86/libv86.js?v=20261213-jit3072"></script>
 <script>
 'use strict';
 
@@ -561,7 +561,7 @@ function createEmulator() {
   const memoryMiB = stateMemoryMiB || Number(params.get('ram') || 1024);
   memorySizeBytes = memoryMiB * 1024 * 1024;
   const options = Object.assign({
-    wasm_path: 'assets/v86/v86.wasm',
+    wasm_path: 'assets/v86/v86.wasm?v=20261213-jit3072',
     memory_size: memorySizeBytes,
     vga_memory_size: 8 * 1024 * 1024,
     screen_container: screenContainer,
@@ -875,7 +875,18 @@ $('mouse').addEventListener('click', () => {
   screenContainer.focus();
 });
 
-screenContainer.addEventListener('mousedown', () => screenContainer.focus());
+screenContainer.addEventListener('mousedown', event => {
+  screenContainer.focus();
+  // Restoring absolute mode doesn't restore the adapter's last coordinates.
+  // A stationary pointer can click before the first mousemove. Set its position
+  // before v86 handles the button on window, using the same canvas transform.
+  if(absoluteMouse && !document.pointerLockElement && emulator?.bus) {
+    const rect = screenContainer.getBoundingClientRect();
+    emulator.bus.send('mouse-absolute', [
+      event.clientX - rect.left, event.clientY - rect.top, rect.width, rect.height,
+    ]);
+  }
+});
 screenContainer.querySelector('canvas').addEventListener('dblclick', () => {
   if(emulator && !absoluteMouse) emulator.lock_mouse();
 });

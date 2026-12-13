@@ -27,7 +27,7 @@ scripts/package-image.sh
 python3 serve.py 8000
 ```
 
-For a fast startup, let Windows reach the desktop in the browser, open the page with `?dev=1`, use **Save state**, then run `scripts/install-state.sh`. The saved v86 state is compressed and referenced as `initial_state`, causing later visits to restore directly to the desktop instead of booting from scratch. By default new browser boots use 1024 MiB RAM, the minimum for 32-bit Windows 10.
+For a fast startup, open the page with `?dev=1` and let Windows reach the desktop. Move the mouse over the display to initialize absolute input. Open Start once, wait for the icons to load, then close it and let disk activity settle. Use **Save state** and run `scripts/install-state.sh`. The saved v86 state is compressed and referenced as `initial_state`, causing later visits to restore directly to the desktop instead of booting from scratch. By default new browser boots use 1024 MiB RAM, the minimum for 32-bit Windows 10.
 
 Saved states also contain sparse disk writes made after packaging. `scripts/commit-state-writes.py` can commit those writes into the raw disk and strip them from the state; repackage and reinstall the state afterward. This substantially reduces restore memory pressure and avoids storing hundreds of thousands of tiny disk blocks in the state.
 
@@ -44,4 +44,17 @@ Useful development modes:
 - The installer media is ordinary Windows 10 Pro consumer media rather than evaluation media. The ISO does not include a license or activation entitlement; use it only with a valid Windows license. Neither activation nor redistribution rights for a preinstalled Windows image are granted by the installation media.
 - Windows 10 22H2 is end of support. Treat networking as untrusted and prefer leaving network emulation disabled. The generated image currently uses unattended local autologon with a well-known password, which is another reason not to enable networking or expose it beyond local experimentation.
 - Browser emulation is single-threaded and much slower than KVM. Responsiveness comes primarily from a small installation, lazy compressed disk loading, and restoring a saved state.
-- Bundled v86 build: copy/v86 commit `9457e7a` or later, which includes NX-bit support required by Windows 10. Rebuild it with `scripts/build-v86.sh`; the local performance patch is in `patches/v86-performance.patch`.
+- Bundled v86 build: copy/v86 commit `9457e7a2`, which includes NX-bit support required by Windows 10. Rebuild both assets together with `scripts/build-v86.sh`. This requires Node.js, make, Python 3, Nix, and Rust via rustup with the `wasm32-unknown-unknown` target installed. The patch in `patches/v86-performance.patch` sets the JavaScript and Rust JIT tables to 3,072 entries to reduce full cache clears during Windows startup. This can increase browser memory use.
+
+## Check keyboard and mouse input
+
+Run `node scripts/test-input.cjs` after updating v86. This exercises the bundled
+emulator's PS/2 command, status and data ports before and after restoring a
+snapshot. It uses a blank in-memory disk and needs no Windows image. Each
+port has one device binding shared by all access widths. Registering a second
+device for 32-bit access to 0x60 or 0x64 can break the 8-bit keyboard and mouse
+handlers. The Windows VMware mouse driver uses the existing 0x5658 interface.
+
+For an end-to-end check, restore the desktop, move over the display, click the
+Recycle Bin once and press Down. The selection should move to the next icon.
+Use Win+R to check text entry once the shell has finished loading.

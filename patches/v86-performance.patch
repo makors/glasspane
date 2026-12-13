@@ -258,6 +258,19 @@ index 828797f1..8ccb6572 100644
          }
          else
          {
+diff --git a/src/const.js b/src/const.js
+index a672ca47..a27352e4 100644
+--- a/src/const.js
++++ b/src/const.js
+@@ -130,7 +130,7 @@ export const FW_CFG_SIGNATURE_QEMU = 0x554D4551;
+
+
+ // See same constant in jit.rs
+-export const WASM_TABLE_SIZE = 900;
++export const WASM_TABLE_SIZE = 3072;
+
+ export const WASM_TABLE_OFFSET = 1024;
+
 diff --git a/src/ide.js b/src/ide.js
 index 4858cd48..a3c47cf6 100644
 --- a/src/ide.js
@@ -284,6 +297,19 @@ index fcc588f0..28edeec0 100644
  {
      v86.prototype.yield = function(t, tick)
      {
+diff --git a/src/rust/jit.rs b/src/rust/jit.rs
+index 574a78ac..7d56cd5e 100644
+--- a/src/rust/jit.rs
++++ b/src/rust/jit.rs
+@@ -79,7 +79,7 @@ pub const JIT_THRESHOLD: u32 = 200 * 1000;
+ pub const BRTABLE_CUTOFF: usize = 10;
+
+ // needs to be synced to const.js
+-pub const WASM_TABLE_SIZE: u32 = 900;
++pub const WASM_TABLE_SIZE: u32 = 3072;
+
+ pub const CHECK_JIT_STATE_INVARIANTS: bool = false;
+
 diff --git a/src/vga.js b/src/vga.js
 index 9b90f645..54ae031e 100644
 --- a/src/vga.js
