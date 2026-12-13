@@ -469,6 +469,7 @@ let startedAt = 0;
 let statusTimer = 0;
 let absoluteMouse = false;
 let captureInProgress = false;
+let savingState = false;
 let ideReadsInFlight = 0;
 let ideReadCount = 0;
 let ideReadBytes = 0;
@@ -666,7 +667,7 @@ function createEmulator() {
     enterRunning();
   });
   emulator.add_listener('emulator-started', () => {
-    $('savestate').disabled = false;
+    $('savestate').disabled = savingState;
     // Also covers resuming a stopped machine, where "ready" does not fire again.
     if(startedAt) enterRunning();
   });
@@ -674,7 +675,7 @@ function createEmulator() {
   const autosaveMs = Number(new URLSearchParams(location.search).get('autosave') || 0);
   if(autosaveMs) {
     const timer = setInterval(() => {
-      if(captureInProgress || $('savestate').disabled || !emulator.is_running()) return;
+      if(savingState || $('savestate').disabled || !emulator.is_running()) return;
       if(ideReadsInFlight || performance.now() - lastIdeActivity < autosaveMs) return;
       clearInterval(timer);
       $('savestate').click();
@@ -827,17 +828,35 @@ async function benchmarkStartMenu(timeoutMs = 10000) {
 window.glasspaneMetrics = glasspaneMetrics;
 window.benchmarkStartMenu = benchmarkStartMenu;
 
-$('savestate').addEventListener('click', async () => {
-  if(!emulator) return;
-  const button = $('savestate');
+async function captureState(button) {
+  const wasRunning = emulator.is_running();
+  const refocus = document.activeElement === button || document.activeElement === screenContainer;
   button.disabled = true;
   captureInProgress = true;
-  const wasRunning = emulator.is_running ? emulator.is_running() : true;
-  setStatus('Saving emulator state…');
   try {
     if(wasRunning) await emulator.stop();
     if(!await waitForIdeReads()) throw new Error('disk reads did not finish');
-    const state = await emulator.save_state();
+    return await emulator.save_state();
+  } finally {
+    captureInProgress = false;
+    // The snapshot now owns its bytes. Resume before the first upload so
+    // the guest remains interactive while the server writes the file.
+    if(wasRunning) {
+      await emulator.run();
+      if(refocus && (document.activeElement === document.body || document.activeElement === button)) {
+        screenContainer.focus();
+      }
+    }
+  }
+}
+
+$('savestate').addEventListener('click', async () => {
+  if(!emulator || savingState) return;
+  const button = $('savestate');
+  savingState = true;
+  setStatus('Saving emulator state…');
+  try {
+    const state = await captureState(button);
     try {
       // A single request can cause several RAM-sized copies in Chromium.
       // Keep only one small part in flight and wait for the final commit.
@@ -846,6 +865,7 @@ $('savestate').addEventListener('click', async () => {
         byte => byte.toString(16).padStart(2, '0')).join('');
       for(let offset = 0; offset < state.byteLength; offset += partSize) {
         const end = Math.min(offset + partSize, state.byteLength);
+        statusEl.textContent = `Saving emulator state… ${Math.floor(100 * offset / state.byteLength)}%`;
         const response = await fetch('/upload-state', {
           method: 'POST',
           body: new Uint8Array(state, offset, end - offset),
@@ -873,9 +893,8 @@ $('savestate').addEventListener('click', async () => {
     console.error(error);
     setStatus('Could not save emulator state', true, 10000);
   } finally {
-    captureInProgress = false;
-    if(wasRunning) await emulator.run();
-    button.disabled = false;
+    savingState = false;
+    button.disabled = !emulator.is_running();
   }
 });
 
