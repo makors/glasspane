@@ -29,6 +29,12 @@ python3 serve.py 8000
 
 For a fast startup, open the page with `?dev=1` and let Windows reach the desktop. Move the mouse over the display to initialize absolute input. Open Start once, wait for the icons to load, then close it and let disk activity settle. Use **Save state** and run `scripts/install-state.sh`. The saved v86 state is compressed and referenced as `initial_state`, causing later visits to restore directly to the desktop instead of booting from scratch. By default new browser boots use 1024 MiB RAM, the minimum for 32-bit Windows 10.
 
+The local server accepts snapshots in 16 MiB parts to limit browser memory use.
+It keeps one upload in progress. Starting another save supersedes an unfinished
+upload, and only a completed upload replaces the previous snapshot. Restart
+`serve.py` after upgrading from the single-request uploader. To check this
+protocol with a temporary directory, run `python3 scripts/test-upload.py`.
+
 Saved states also contain sparse disk writes made after packaging. `scripts/commit-state-writes.py` can commit those writes into the raw disk and strip them from the state; repackage and reinstall the state afterward. This substantially reduces restore memory pressure and avoids storing hundreds of thousands of tiny disk blocks in the state.
 
 Useful development modes:

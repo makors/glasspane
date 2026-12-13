@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import threading
+import struct
 import json
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -110,58 +111,94 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError:
             self.send_error(411)
             return
-        if length < 16:
+
+        try:
+            with UPLOAD_LOCK:
+                complete = self.receive_state(length)
+        except (OSError, ValueError):
             self.send_error(400)
             return
 
-        os.makedirs(os.path.join(ROOT, 'state'), exist_ok=True)
+        self.send_response(200 if complete else 202)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def receive_state(self, length):
+        # Accept older clients that send a complete snapshot in one POST.
+        start, total = 0, length
+        token = self.headers.get('X-Glasspane-Upload', '')
+        if 'Content-Range' in self.headers or token:
+            match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', self.headers.get('Content-Range', ''))
+            if not match or not re.fullmatch(r'[a-f0-9]{32}', token):
+                raise ValueError('missing upload range or id')
+            start, end, total = map(int, match.groups())
+            if end >= total or end - start + 1 != length:
+                raise ValueError('invalid upload range')
+        if length <= 0 or (start == 0 and length < 16):
+            raise ValueError('invalid upload length')
+
+        image_id = self.headers.get('X-Glasspane-Image-Id', '')
+        memory_size = self.headers.get('X-Glasspane-Memory-Size', '')
+        identity = (token, total, image_id, memory_size)
         target = os.path.join(ROOT, 'state', 'glasspane-state.bin')
-        tmp = target + f'.tmp.{os.getpid()}.{threading.get_ident()}'
-        remaining = length
+        tmp = target + f'.tmp.{os.getpid()}'
+        # Keep a single partial upload. A fresh first part supersedes an
+        # abandoned save. Stale tabs cannot append bytes to a newer one.
+        if start:
+            if getattr(self.server, 'pending_upload', None) != (identity, start):
+                raise ValueError('out of order upload')
+        else:
+            header = self.rfile.read(16)
+            if len(header) != 16:
+                raise ValueError('short header')
+            magic, version, total_length, info_length = struct.unpack('<4I', header)
+            if magic != 0x86768676 or version != 6 or total_length != total or info_length > total - 16:
+                raise ValueError('invalid v86 state header')
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+
+        self.server.pending_upload = None
+        complete = start + length == total
         try:
-            with UPLOAD_LOCK, open(tmp, 'wb') as out:
+            with open(tmp, 'ab' if start else 'wb') as out:
+                if out.tell() != start:
+                    raise ValueError('partial state size mismatch')
+                remaining = length
+                if not start:
+                    out.write(header)
+                    remaining -= 16
                 while remaining:
                     data = self.rfile.read(min(1024 * 1024, remaining))
                     if not data:
-                        break
+                        raise ValueError('truncated upload')
                     out.write(data)
                     remaining -= len(data)
-                if remaining:
-                    raise ValueError('truncated upload')
-                out.flush()
-                os.fsync(out.fileno())
+                if complete:
+                    out.flush()
+                    os.fsync(out.fileno())
 
-            with open(tmp, 'rb') as uploaded:
-                header = uploaded.read(16)
-            magic, version, total_length, info_length = int.from_bytes(header[0:4], 'little'), int.from_bytes(header[4:8], 'little'), int.from_bytes(header[8:12], 'little'), int.from_bytes(header[12:16], 'little')
-            if magic != 0x86768676 or version != 6 or total_length != length or info_length > length - 16:
-                raise ValueError('invalid v86 state header')
+            if not complete:
+                self.server.pending_upload = (identity, start + length)
+                return False
+
             os.replace(tmp, target)
-            image_id = self.headers.get('X-Glasspane-Image-Id', '')
-            memory_size = self.headers.get('X-Glasspane-Memory-Size', '')
             if image_id or memory_size:
                 meta = {
-                    'image_id': image_id if all(c in '0123456789abcdef' for c in image_id.lower()) and len(image_id) <= 64 else '',
-                    'memory_size': int(memory_size) if memory_size.isdigit() else 0,
+                    'image_id': image_id if re.fullmatch(r'[a-fA-F0-9]{1,64}', image_id) else '',
+                    'memory_size': int(memory_size) if re.fullmatch(r'[0-9]{1,10}', memory_size) else 0,
                 }
                 meta_target = target + '.meta.json'
-                meta_tmp = meta_target + f'.tmp.{os.getpid()}.{threading.get_ident()}'
+                meta_tmp = meta_target + f'.tmp.{os.getpid()}'
                 with open(meta_tmp, 'w') as meta_file:
                     json.dump(meta, meta_file, indent=2)
                     meta_file.write('\n')
                 os.replace(meta_tmp, meta_target)
+            return True
         except (OSError, ValueError):
             try:
                 os.unlink(tmp)
             except FileNotFoundError:
                 pass
-            self.send_error(400)
-            return
-
-        self.send_response(200)
-        self.send_header('Content-Length', '2')
-        self.end_headers()
-        self.wfile.write(b'ok')
+            raise
 
     def copyfile(self, source, outputfile):
         while True:

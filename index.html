@@ -839,19 +839,28 @@ $('savestate').addEventListener('click', async () => {
     if(!await waitForIdeReads()) throw new Error('disk reads did not finish');
     const state = await emulator.save_state();
     try {
-      const response = await fetch('/upload-state', {
-        method: 'POST',
-        body: state,
-        headers: {
-          'X-Glasspane-Image-Id': bootConfig.type === 'disk' ? bootConfig.manifest.image_id || '' : '',
-          'X-Glasspane-Memory-Size': String(memorySizeBytes),
-        },
-      });
-      if(response.ok) {
-        setStatus('State saved to state/glasspane-state.bin', false, 8000);
-      } else {
-        throw new Error('upload failed');
+      // A single request can cause several RAM-sized copies in Chromium.
+      // Keep only one small part in flight and wait for the final commit.
+      const partSize = 16 * 1024 * 1024;
+      const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        byte => byte.toString(16).padStart(2, '0')).join('');
+      for(let offset = 0; offset < state.byteLength; offset += partSize) {
+        const end = Math.min(offset + partSize, state.byteLength);
+        const response = await fetch('/upload-state', {
+          method: 'POST',
+          body: new Uint8Array(state, offset, end - offset),
+          headers: {
+            'Content-Range': `bytes ${offset}-${end - 1}/${state.byteLength}`,
+            'X-Glasspane-Upload': uploadId,
+            'X-Glasspane-Image-Id': bootConfig.type === 'disk' ? bootConfig.manifest.image_id || '' : '',
+            'X-Glasspane-Memory-Size': String(memorySizeBytes),
+          },
+        });
+        if(response.status !== (end === state.byteLength ? 200 : 202)) {
+          throw new Error('upload failed');
+        }
       }
+      setStatus('State saved to state/glasspane-state.bin', false, 8000);
     } catch(_) {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([state], { type: 'application/octet-stream' }));
