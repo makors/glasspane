@@ -50,6 +50,18 @@ vm.add_listener('emulator-ready', async () => {
       }
       cpu.mem8.set(expected);
       const raw = await vm.save_state();
+      // Compare the format-6 buffers against the standalone CPU state.
+      // A round trip alone could hide a simultaneous change in both paths.
+      const data = Buffer.from(raw);
+      const end = 16 + data.readUInt32LE(12);
+      const { state, buffer_infos } = JSON.parse(data.toString('utf8', 16, end));
+      const standalone = cpu.get_state();
+      for(const slot of [77, 78]) {
+        const { offset, length } = buffer_infos[state[slot].buffer_id];
+        const start = ((end + 3) & ~3) + offset;
+        assert(data.subarray(start, start + length).equals(standalone[slot]),
+          name + ' serialized RAM or bitmap mismatch');
+      }
       const zst = execFileSync('zstd', ['-q', '-1', '-c'], {
         input: new Uint8Array(raw),
         maxBuffer: 32 * 1024 * 1024,

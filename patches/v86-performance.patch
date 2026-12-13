@@ -272,9 +272,27 @@ index a672ca47..a27352e4 100644
  export const WASM_TABLE_OFFSET = 1024;
 
 diff --git a/src/cpu.js b/src/cpu.js
-index 61cec324..b3294944 100644
+index 61cec324..df8de310 100644
 --- a/src/cpu.js
 +++ b/src/cpu.js
+@@ -458,7 +458,7 @@ CPU.prototype.jit_clear_all_funcs = function()
+     }
+ };
+
+-CPU.prototype.get_state = function()
++CPU.prototype.get_state = function(defer_memory = false)
+ {
+     var state = [];
+
+@@ -553,7 +553,7 @@ CPU.prototype.get_state = function()
+     state[74] = this.fpu_dp_selector[0];
+     state[75] = this.fpu_opcode[0];
+
+-    const { packed_memory, bitmap } = this.pack_memory();
++    const { packed_memory, bitmap } = this.pack_memory(defer_memory);
+     state[77] = packed_memory;
+     state[78] = new Uint8Array(bitmap.get_buffer());
+
 @@ -630,7 +630,7 @@ CPU.prototype.get_state_ioapic = function()
      return new Uint8Array(this.wasm_memory.buffer, this.get_ioapic_addr(), IOAPIC_STRUCT_SIZE);
  };
@@ -295,7 +313,77 @@ index 61cec324..b3294944 100644
      this.unpack_memory(bitmap, packed_memory);
 
      this.update_state_flags();
-@@ -919,21 +921,31 @@ CPU.prototype.pack_memory = function()
+@@ -888,52 +890,83 @@ CPU.prototype.set_state_ioapic = function(state)
+     }
+ };
+
+-CPU.prototype.pack_memory = function()
++// The synchronous serializer can write nonzero runs straight into its
++// final buffer. Keep direct get_state() calls independent of live RAM.
++export class PackedMemory
+ {
+-    dbg_assert((this.mem8.length & 0xFFF) === 0);
+-
+-    const page_count = this.mem8.length >> 12;
+-    const nonzero_pages = [];
+-    for(let page = 0; page < page_count; page++)
++    constructor(cpu)
+     {
+-        if(!this.is_memory_zeroed(page << 12, 0x1000))
++        this.cpu = cpu;
++        const pages = cpu.mem8.length >>> 12;
++        this.bitmap = new Bitmap(pages);
++        this.byteLength = 0;
++        for(let page = 0; page < pages; page++)
+         {
+-            nonzero_pages.push(page);
++            if(!cpu.is_memory_zeroed(page << 12, 4096))
++            {
++                this.bitmap.set(page, 1);
++                this.byteLength += 4096;
++            }
+         }
+     }
+
+-    const bitmap = new Bitmap(page_count);
+-    const packed_memory = new Uint8Array(nonzero_pages.length << 12);
+-
+-    for(const [i, page] of nonzero_pages.entries())
++    write_to(target, offset)
+     {
+-        bitmap.set(page, 1);
+-
+-        const offset = page << 12;
+-        const page_contents = this.mem8.subarray(offset, offset + 0x1000);
+-        packed_memory.set(page_contents, i << 12);
++        const memory = this.cpu.mem8.subarray(0);
++        const pages = memory.length >>> 12;
++        for(let page = 0; page < pages;)
++        {
++            if(!this.bitmap.get(page))
++            {
++                page++;
++                continue;
++            }
++            const start = page++;
++            while(page < pages && this.bitmap.get(page)) page++;
++            target.set(memory.subarray(start * 4096, page * 4096), offset);
++            offset += (page - start) * 4096;
++        }
+     }
++}
++
++CPU.prototype.pack_memory = function(defer = false)
++{
++    dbg_assert((this.mem8.length & 0xFFF) === 0);
++    const packed = new PackedMemory(this);
++    if(defer) return { bitmap: packed.bitmap, packed_memory: packed };
+
+-    return { bitmap, packed_memory };
++    const packed_memory = new Uint8Array(packed.byteLength);
++    packed.write_to(packed_memory, 0);
++    return { bitmap: packed.bitmap, packed_memory };
+ };
 
  CPU.prototype.unpack_memory = function(bitmap, packed_memory)
  {
@@ -379,10 +467,54 @@ index 574a78ac..7d56cd5e 100644
  pub const CHECK_JIT_STATE_INVARIANTS: bool = false;
 
 diff --git a/src/state.js b/src/state.js
-index af430fdc..678ad993 100644
+index af430fdc..7dbecb66 100644
 --- a/src/state.js
 +++ b/src/state.js
-@@ -260,6 +260,11 @@ export function restore_state(cpu, state)
+@@ -1,6 +1,6 @@
+ import { h } from "./lib.js";
+ import { dbg_assert, dbg_log } from "./log.js";
+-import { CPU } from "./cpu.js";
++import { CPU, PackedMemory } from "./cpu.js";
+
+ const STATE_VERSION = 6;
+ const STATE_MAGIC = 0x86768676|0;
+@@ -55,6 +55,14 @@ function save_object(obj, saved_buffers)
+         };
+     }
+
++    if(obj instanceof PackedMemory)
++    {
++        return {
++            "__state_type__": "Uint8Array",
++            "buffer_id": saved_buffers.push(obj) - 1,
++        };
++    }
++
+     if(obj.constructor === Object)
+     {
+         console.log(obj);
+@@ -81,7 +89,7 @@ function save_object(obj, saved_buffers)
+         console.log("Object without get_state: ", obj);
+     }
+
+-    var state = obj.get_state();
++    var state = obj instanceof CPU ? obj.get_state(true) : obj.get_state();
+     var result = [];
+
+     for(var i = 0; i < state.length; i++)
+@@ -186,6 +194,11 @@ export function save_state(cpu)
+     for(var i = 0; i < saved_buffers.length; i++)
+     {
+         var buffer = saved_buffers[i];
++        if(buffer instanceof PackedMemory)
++        {
++            buffer.write_to(buffer_block, buffer_infos[i].offset);
++            continue;
++        }
+         dbg_assert(buffer.constructor === Uint8Array);
+         buffer_block.set(buffer, buffer_infos[i].offset);
+     }
+@@ -260,6 +273,11 @@ export function restore_state(cpu, state)
          const buffer_infos = info_block_obj["buffer_infos"];
          const buffers = [];
 
@@ -394,7 +526,7 @@ index af430fdc..678ad993 100644
          let position = STATE_INFO_BLOCK_START + info_block_len;
 
          for(const buffer_info of buffer_infos)
-@@ -272,8 +277,17 @@ export function restore_state(cpu, state)
+@@ -272,8 +290,17 @@ export function restore_state(cpu, state)
                  const ptr = cpu.zstd_read(ctx, front_padding) >>> 0;
                  cpu.zstd_read_free(ptr, front_padding);
 
@@ -414,7 +546,7 @@ index af430fdc..678ad993 100644
 
                  let have = 0;
                  while(have < buffer_info.length)
-@@ -301,7 +315,7 @@ export function restore_state(cpu, state)
+@@ -301,7 +328,7 @@ export function restore_state(cpu, state)
          }
 
          state_object = restore_buffers(state_object, buffers);

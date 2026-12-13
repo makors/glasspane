@@ -49,7 +49,8 @@ Useful development modes:
 ## Check saved states and input
 
 Large compressed snapshots restore packed pages directly into guest RAM.
-v86 expands the pages backwards to avoid a second RAM-sized buffer. Run
+v86 expands the pages backwards to avoid a second RAM-sized buffer. When
+saving, v86 writes runs of nonzero pages directly to the snapshot buffer. Run
 `node scripts/test-restore.cjs` with `zstd` on PATH to check raw and compressed
 states, overlapping copies, zero pages, and WebAssembly memory growth.
 
