@@ -44,9 +44,14 @@ Useful development modes:
 - The installer media is ordinary Windows 10 Pro consumer media rather than evaluation media. The ISO does not include a license or activation entitlement; use it only with a valid Windows license. Neither activation nor redistribution rights for a preinstalled Windows image are granted by the installation media.
 - Windows 10 22H2 is end of support. Treat networking as untrusted and prefer leaving network emulation disabled. The generated image currently uses unattended local autologon with a well-known password, which is another reason not to enable networking or expose it beyond local experimentation.
 - Browser emulation is single-threaded and much slower than KVM. Responsiveness comes primarily from a small installation, lazy compressed disk loading, and restoring a saved state.
-- Bundled v86 build: copy/v86 commit `9457e7a2`, which includes NX-bit support required by Windows 10. Rebuild both assets together with `scripts/build-v86.sh`. This requires Node.js, make, Python 3, Nix, and Rust via rustup with the `wasm32-unknown-unknown` target installed. The patch in `patches/v86-performance.patch` sets the JavaScript and Rust JIT tables to 3,072 entries to reduce full cache clears during Windows startup. This can increase browser memory use.
+- Bundled v86 build: copy/v86 commit `9457e7a2`, which includes NX-bit support required by Windows 10. Rebuild both assets together with `scripts/build-v86.sh`. This requires Node.js, make, Python 3, zstd, Nix, and Rust via rustup with the `wasm32-unknown-unknown` target installed. The patch in `patches/v86-performance.patch` sets the JavaScript and Rust JIT tables to 3,072 entries to reduce full cache clears during Windows startup. This can increase browser memory use.
 
-## Check keyboard and mouse input
+## Check saved states and input
+
+Large compressed snapshots restore packed pages directly into guest RAM.
+v86 expands the pages backwards to avoid a second RAM-sized buffer. Run
+`node scripts/test-restore.cjs` with `zstd` on PATH to check raw and compressed
+states, overlapping copies, zero pages, and WebAssembly memory growth.
 
 Run `node scripts/test-input.cjs` after updating v86. This exercises the bundled
 emulator's PS/2 command, status and data ports before and after restoring a

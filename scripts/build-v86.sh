@@ -21,15 +21,21 @@ if ! git cat-file -e "$V86_COMMIT^{commit}" 2>/dev/null; then
   git fetch --depth=1 --filter=blob:none origin "$V86_COMMIT"
 fi
 patch="$ROOT/patches/v86-performance.patch"
+# A subsequent Glasspane revision may change the patch. Keep the previous
+# diff so that we can undo it without resetting edits in the build checkout.
+applied=$(git rev-parse --git-path glasspane-applied.patch)
 if ! git diff --quiet || ! git diff --cached --quiet; then
-  if ! git diff --cached --quiet || ! git diff --abbrev=8 | sed 's/^ $//' | cmp -s - <(sed 's/^ $//' "$patch"); then
+  previous=$patch
+  if [ -f "$applied" ]; then previous=$applied; fi
+  if ! git diff --cached --quiet || ! git diff --abbrev=8 | sed 's/^ $//' | cmp -s - <(sed 's/^ $//' "$previous"); then
     echo "Unrecognized changes in $WORKDIR. Use a clean V86_WORKDIR." >&2
     exit 1
   fi
-  git apply --reverse "$patch"
+  git apply --reverse "$previous"
 fi
 git checkout --detach "$V86_COMMIT"
 git apply "$patch"
+cp "$patch" "$applied"
 
 mkdir -p closure-compiler
 if [ ! -f closure-compiler/compiler.jar ] || ! printf '%s  %s\n' "$CLOSURE_SHA256" closure-compiler/compiler.jar | sha256sum -c - >/dev/null 2>&1; then
@@ -41,4 +47,5 @@ fi
 nix shell nixpkgs#openjdk nixpkgs#llvmPackages.clang-unwrapped -c make build/libv86.js build/v86.wasm
 cp build/libv86.js build/v86.wasm "$ROOT/assets/v86/"
 node "$ROOT/scripts/test-input.cjs"
+node "$ROOT/scripts/test-restore.cjs"
 printf '[glasspane] built JavaScript and WebAssembly from v86 %s\n' "$V86_COMMIT"

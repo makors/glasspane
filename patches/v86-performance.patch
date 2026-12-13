@@ -271,6 +271,74 @@ index a672ca47..a27352e4 100644
 
  export const WASM_TABLE_OFFSET = 1024;
 
+diff --git a/src/cpu.js b/src/cpu.js
+index 61cec324..b3294944 100644
+--- a/src/cpu.js
++++ b/src/cpu.js
+@@ -630,7 +630,7 @@ CPU.prototype.get_state_ioapic = function()
+     return new Uint8Array(this.wasm_memory.buffer, this.get_ioapic_addr(), IOAPIC_STRUCT_SIZE);
+ };
+
+-CPU.prototype.set_state = function(state)
++CPU.prototype.set_state = function(state, packed_size = 0)
+ {
+     this.memory_size[0] = state[0];
+
+@@ -771,7 +771,9 @@ CPU.prototype.set_state = function(state)
+     if(state[88] !== undefined) this.mxcsr = state[88];
+
+     const bitmap = new Bitmap(state[78].buffer);
+-    const packed_memory = state[77];
++    // Device restoration can grow WebAssembly memory and detach old views.
++    // Acquire the staged bytes only now, immediately before expanding them.
++    const packed_memory = packed_size ? this.mem8.subarray(0, packed_size) : state[77];
+     this.unpack_memory(bitmap, packed_memory);
+
+     this.update_state_flags();
+@@ -919,21 +921,31 @@ CPU.prototype.pack_memory = function()
+
+ CPU.prototype.unpack_memory = function(bitmap, packed_memory)
+ {
+-    this.zero_memory(0, this.memory_size[0]);
+-
+-    const page_count = this.memory_size[0] >> 12;
+-    let packed_page = 0;
+-
+-    for(let page = 0; page < page_count; page++)
+-    {
+-        if(bitmap.get(page))
++    // Packed pages can share the destination. Expand from the end, so
++    // writing a page (or zeroing a hole) never overwrites unread input.
++    // Copy contiguous runs together and avoid a Proxy lookup per page.
++    const memory = this.mem8.subarray(0);
++    let end = this.memory_size[0] >>> 12;
++    let remaining = packed_memory.length;
++    while(end)
++    {
++        let start = end - 1;
++        const present = bitmap.get(start);
++        while(start && bitmap.get(start - 1) === present) start--;
++        if(present)
++        {
++            const bytes = (end - start) * 4096;
++            if(bytes > remaining) throw new Error("Truncated packed memory");
++            remaining -= bytes;
++            memory.set(packed_memory.subarray(remaining, remaining + bytes), start * 4096);
++        }
++        else
+         {
+-            const offset = packed_page << 12;
+-            const view = packed_memory.subarray(offset, offset + 0x1000);
+-            this.mem8.set(view, page << 12);
+-            packed_page++;
++            memory.fill(0, start * 4096, end * 4096);
+         }
++        end = start;
+     }
++    if(remaining) throw new Error("Invalid packed memory length");
+ };
+
+ CPU.prototype.reboot_internal = function()
 diff --git a/src/ide.js b/src/ide.js
 index 4858cd48..a3c47cf6 100644
 --- a/src/ide.js
@@ -310,6 +378,51 @@ index 574a78ac..7d56cd5e 100644
 
  pub const CHECK_JIT_STATE_INVARIANTS: bool = false;
 
+diff --git a/src/state.js b/src/state.js
+index af430fdc..678ad993 100644
+--- a/src/state.js
++++ b/src/state.js
+@@ -260,6 +260,11 @@ export function restore_state(cpu, state)
+         const buffer_infos = info_block_obj["buffer_infos"];
+         const buffers = [];
+
++        // Format 6 stores packed RAM at CPU slot 77 and its bitmap at 78.
++        // Stage large RAM buffers at the start of guest RAM itself. Keep the
++        // ordinary allocation path for devices and mismatched configurations.
++        const ram = state_object[77];
++        let packed_size = 0;
+         let position = STATE_INFO_BLOCK_START + info_block_len;
+
+         for(const buffer_info of buffer_infos)
+@@ -272,8 +277,17 @@ export function restore_state(cpu, state)
+                 const ptr = cpu.zstd_read(ctx, front_padding) >>> 0;
+                 cpu.zstd_read_free(ptr, front_padding);
+
+-                const buffer = new Uint8Array(buffer_info.length);
+-                buffers.push(buffer.buffer);
++                const in_place = ram && ram["buffer_id"] === buffers.length &&
++                    ram["__state_type__"] === "Uint8Array" &&
++                    state_object[0] === cpu.mem8.length &&
++                    buffer_info.length <= state_object[0] && !(buffer_info.length & 4095);
++                const buffer = in_place ? cpu.mem8 : new Uint8Array(buffer_info.length);
++                if(in_place)
++                {
++                    packed_size = buffer_info.length;
++                    state_object[77] = null;
++                }
++                buffers.push(in_place ? null : buffer.buffer);
+
+                 let have = 0;
+                 while(have < buffer_info.length)
+@@ -301,7 +315,7 @@ export function restore_state(cpu, state)
+         }
+
+         state_object = restore_buffers(state_object, buffers);
+-        cpu.set_state(state_object);
++        cpu.set_state(state_object, packed_size);
+
+         cpu.zstd_free_ctx(ctx);
+     }
 diff --git a/src/vga.js b/src/vga.js
 index 9b90f645..54ae031e 100644
 --- a/src/vga.js
