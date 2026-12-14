@@ -566,10 +566,42 @@ index fcc588f0..53450000 100644
      v86.prototype.yield = function(t, tick)
      {
 diff --git a/src/rust/jit.rs b/src/rust/jit.rs
-index 574a78ac..7d56cd5e 100644
+index 574a78ac..4d9a0d2d 100644
 --- a/src/rust/jit.rs
 +++ b/src/rust/jit.rs
-@@ -79,7 +79,7 @@ pub const JIT_THRESHOLD: u32 = 200 * 1000;
+@@ -74,12 +74,39 @@ static mut JIT_USE_LOOP_SAFETY: bool = true;
+ pub static mut MAX_EXTRA_BASIC_BLOCKS: u32 = 250;
+
+ pub const JIT_THRESHOLD: u32 = 200 * 1000;
++static mut JIT_EFFICIENCY: bool = false;
++
++// Promote busy loops early without compiling every page touched during
++// startup. Decay recent heat by one per 32 guest instructions. The total
++// still promotes steady activity that is spread over many pages.
++#[derive(Default)]
++struct PageHeat {
++    total: u32,
++    recent: u32,
++    last_counter: u32,
++}
++
++impl PageHeat {
++    fn record(&mut self, heat: u32, counter: u32) -> bool {
++        self.total = self.total.saturating_add(heat);
++        if unsafe { !JIT_EFFICIENCY } {
++            return self.total >= JIT_THRESHOLD;
++        }
++        // Quantize the counter before subtracting so short blocks also
++        // contribute to decay. Wrapping subtraction handles counter rollover.
++        let now = counter & !31;
++        let decay = now.wrapping_sub(self.last_counter) >> 5;
++        self.last_counter = now;
++        self.recent = self.recent.saturating_sub(decay).saturating_add(heat);
++        self.total >= 1_000_000 || self.recent >= 100 * 1000
++    }
++}
+
+ // less branches will generate if-else, more will generate brtable
  pub const BRTABLE_CUTOFF: usize = 10;
 
  // needs to be synced to const.js
@@ -578,6 +610,74 @@ index 574a78ac..7d56cd5e 100644
 
  pub const CHECK_JIT_STATE_INVARIANTS: bool = false;
 
+@@ -133,7 +160,7 @@ struct JitState {
+     // (faster, but uses much more memory)
+     // or a compressed bitmap (likely faster)
+     // or HashSet<u32> rather than nested
+-    entry_points: HashMap<Page, (u32, HashSet<u16>)>,
++    entry_points: HashMap<Page, (PageHeat, HashSet<u16>)>,
+     pages: HashMap<Page, PageInfo>,
+     wasm_table_index_free_list: Vec<WasmTableIndex>,
+     compiling: Option<(WasmTableIndex, CompilingPageState)>,
+@@ -485,7 +512,7 @@ fn jit_find_basic_blocks(
+                 //    entry_points.union(&existing_entry_points).count() == entry_points.len()
+                 //);
+
+-                *hotness = 0;
++                *hotness = PageHeat::default();
+
+                 for &addr_low in entry_points.iter() {
+                     let addr = virt_target & !0xFFF | addr_low as i32;
+@@ -1035,7 +1062,7 @@ fn jit_analyze_and_generate(
+         });
+         ctx.entry_points
+             .entry(p)
+-            .or_insert_with(|| (0, HashSet::new()));
++            .or_insert_with(|| (PageHeat::default(), HashSet::new()));
+     }
+     for &(addr, state) in &entries {
+         let code = page_info.get_mut(&Page::page_of(addr)).unwrap();
+@@ -2167,21 +2194,20 @@ pub fn jit_increase_hotness_and_maybe_compile(
+     let (hotness, entry_points) = ctx.entry_points.entry(page).or_insert_with(|| {
+         cpu::tlb_set_has_code(page, true);
+         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
+-        (0, HashSet::new())
++        (PageHeat::default(), HashSet::new())
+     });
+
+     if !is_near_end_of_page(phys_address) {
+         entry_points.insert(phys_address as u16 & 0xFFF);
+     }
+
+-    *hotness += heat;
+-    if *hotness >= JIT_THRESHOLD {
++    if hotness.record(heat, unsafe { *global_pointers::instruction_counter }) {
+         if is_compiling {
+             return;
+         }
+         // only try generating if we're in the correct address space
+         if cpu::translate_address_read_no_side_effects(virt_address) == Ok(phys_address) {
+-            *hotness = 0;
++            *hotness = PageHeat::default();
+             jit_analyze_and_generate(&mut ctx, virt_address, phys_address, cs_offset, state_flags)
+         }
+         else {
+@@ -2509,6 +2535,7 @@ pub unsafe fn set_jit_config(index: u32, value: u32) {
+         1 => MAX_PAGES = value,
+         2 => JIT_USE_LOOP_SAFETY = value != 0,
+         3 => MAX_EXTRA_BASIC_BLOCKS = value,
++        4 => JIT_EFFICIENCY = value != 0,
+         _ => dbg_assert!(false),
+     }
+ }
+@@ -2520,6 +2547,7 @@ pub unsafe fn get_jit_config(index: u32) -> u32 {
+         1 => MAX_PAGES as u32,
+         2 => JIT_USE_LOOP_SAFETY as u32,
+         3 => MAX_EXTRA_BASIC_BLOCKS as u32,
++        4 => JIT_EFFICIENCY as u32,
+         _ => 0,
+     }
+ }
 diff --git a/src/rust/zstd.rs b/src/rust/zstd.rs
 index aed4f95b..76a44d18 100644
 --- a/src/rust/zstd.rs

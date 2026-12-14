@@ -9,6 +9,7 @@ const { values: args } = parseArgs({
     seconds: { type: 'string', default: '120' },
     capture: { type: 'boolean' },
     buffered: { type: 'boolean' },
+    efficiency: { type: 'boolean', default: false },
     'jit-pages': { type: 'string', default: '1' },
     'compact-loops': { type: 'boolean' },
   },
@@ -23,6 +24,7 @@ if (!Number.isSafeInteger(timeout) || timeout < 1000) throw Error('Invalid timeo
 if (!['start', 'compare', 'quiet'].includes(args.mode) || (args.capture && args.mode !== 'quiet'))
   throw Error('Choose start, compare or quiet. Only quiet accepts --capture.');
 url.search = '?autostart=1&jitpages=' + jitPages;
+if (args.efficiency) url.searchParams.set('efficiency', '1');
 if (args.buffered) url.searchParams.set('stream', '0');
 if (args.capture) url.searchParams.set('dev', '1');
 if (args['compact-loops']) url.searchParams.set('compact', '1');
@@ -33,17 +35,39 @@ async function open(browser) {
   const start = Date.now();
   await page.goto(url.href, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.glasspaneMetrics?.().running, null, { timeout: 120000 });
-  const { image, pages } = await page.evaluate(() => ({
+  const { image, pages, efficiency } = await page.evaluate(() => ({
     image: bootConfig.manifest.image_id,
     pages: emulator.v86.cpu.wm.exports.get_jit_config(1),
+    efficiency: !!emulator.v86.cpu.wm.exports.get_jit_config(4),
   }));
+  if (efficiency !== args.efficiency) throw Error('Unexpected JIT efficiency setting');
   if (pages !== jitPages) throw Error(`Requested ${jitPages} JIT pages, got ${pages}`);
   const bootMs = Date.now() - start;
   return { page, image, bootMs };
 }
 
+// Include background Wasm compilation threads. Each trial has one page
+// in a private Chromium instance. A renderer restart invalidates the delta.
+async function rendererTimes(session) {
+  const { processInfo } = await session.send('SystemInfo.getProcessInfo');
+  return new Map(
+    processInfo.filter(p => p.type === 'renderer').map(p => [p.id, p.cpuTime]),
+  );
+}
+
+function rendererDelta(before, after) {
+  if (!before.size || before.size !== after.size) return null;
+  let seconds = 0;
+  for (const [pid, time] of before) {
+    if (!after.has(pid) || after.get(pid) < time) return null;
+    seconds += after.get(pid) - time;
+  }
+  return Math.round(seconds * 1000);
+}
+
 async function startTrial(browser, trace) {
   const { page, image, bootMs } = await open(browser);
+  const session = await browser.newBrowserCDPSession();
   try {
     await page.evaluate((trace) => {
       const cpu = emulator.v86.cpu;
@@ -67,6 +91,7 @@ async function startTrial(browser, trace) {
         return compile(slot, addr, flags, ptr, len);
       };
     }, trace);
+    const before = await rendererTimes(session);
     const start = Date.now();
     await page.keyboard.press('Control+Escape', { delay: 80 });
     // Default 1024x768 English Windows 10 image. Require a dark Start panel
@@ -87,15 +112,22 @@ async function startTrial(browser, trace) {
       { timeout, polling: 150 },
     );
     const startMs = Date.now() - start;
+    const rendererCpuMs = rendererDelta(before, await rendererTimes(session));
     const metrics = await page.evaluate(() => ({ ...glasspaneMetrics(), ...jitStats }));
     console.log(
-      JSON.stringify({ image, bootMs, startMs, jitPages, compactLoops: !!args['compact-loops'], metrics }),
+      JSON.stringify({
+        image, bootMs, startMs, rendererCpuMs, jitPages, efficiency: args.efficiency,
+        compactLoops: !!args['compact-loops'], metrics,
+      }),
     );
     if (trace) {
-      await page.waitForFunction(() => compilations.length >= 240, null, { timeout });
-      return { image, modules: await page.evaluate(() => Promise.all(compilations)) };
+      // With fewer compilations the target count may never be reached.
+      // Stop at the same visible event used by the latency benchmark.
+      const modules = await page.evaluate(n => Promise.all(compilations.slice(0, n)), metrics.modules);
+      return { image, modules };
     }
   } finally {
+    await session.detach();
     await page.close();
   }
 }
@@ -172,14 +204,18 @@ async function quietTrial(browser) {
     const a = await startTrial(browser, true),
       b = await startTrial(browser, true);
     if (a.image !== b.image) throw Error('Image changed between trials');
-    const pages = new Set(a.modules.map((x) => x.page)),
-      hashes = new Set(a.modules.map((x) => x.digest));
-    const second = new Set(b.modules.map((x) => x.page));
+    const count = Math.min(a.modules.length, b.modules.length);
+    if (!count) throw Error('No compiled modules to compare');
+    const firstTrial = a.modules.slice(0, count);
+    const secondTrial = b.modules.slice(0, count);
+    const pages = new Set(firstTrial.map((x) => x.page)),
+      hashes = new Set(firstTrial.map((x) => x.digest));
+    const second = new Set(secondTrial.map((x) => x.page));
     console.log(
       JSON.stringify({
-        compared: b.modules.length,
+        compared: count,
         sharedPages: [...second].filter((page) => pages.has(page)).length,
-        reusable: b.modules.filter((x) => hashes.has(x.digest)).length,
+        reusable: secondTrial.filter((x) => hashes.has(x.digest)).length,
       }),
     );
   } finally {

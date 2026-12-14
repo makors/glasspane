@@ -46,6 +46,7 @@ Useful development modes:
 - `?stream=0` downloads the entire snapshot before decoding it. Use this to compare with the default streaming restore.
 - `?dev=1` exposes the save-state control.
 - `?jitpages=3` restores v86's original limit of three guest code pages per compiled module. Glasspane defaults to one page to reduce compilation work while opening apps. Workloads that jump frequently between pages may benefit from a larger limit. Valid values are 1, 2 and 3.
+- `?efficiency=1` reduces background compilation by favoring code pages that run frequently in a short period. It can save CPU time at the cost of slower execution in some workloads.
 - `?compact=1` limits duplication of loop bodies during JIT compilation. This experimental mode can reduce compiler CPU use. Its effect on application latency varies.
 - `?autostart=1` starts the VM immediately without waiting for the Start button.
 
@@ -125,6 +126,19 @@ For an end-to-end check, restore the desktop, move over the display, click the
 Recycle Bin once and press Down. The selection should move to the next icon.
 Use Win+R to check text entry once the shell has finished loading.
 
+## When v86 compiles code
+
+By default a physical code page qualifies for compilation after 200,000
+interpreted instructions. Both profilers accept `--efficiency` to test the
+same optional policy as `?efficiency=1` in the browser.
+
+In efficiency mode, a page qualifies for compilation when its recent count reaches 100,000 or its
+total reaches 1,000,000. The recent count decreases by one for every 32
+guest instructions across all pages. This favors loops that are busy now
+and avoids compiling many pages that Windows visits briefly during startup.
+The counters reset on compilation and are discarded on page invalidation.
+They use guest instruction counts, so host speed does not set the thresholds.
+
 ## Profile runtime performance
 
 Run the offline profiler in a fresh Node.js 24 process for each trial. It reads
@@ -188,13 +202,17 @@ node scripts/profile-browser.cjs --chromium "$(command -v chromium)" --mode quie
 
 Use `--url http://127.0.0.1:PORT/` for a different local server. Compare
 `bootMs` with and without `--buffered` to measure snapshot streaming.
-Start measures
-time until the default 1024×768 Windows 10 desktop displays a dark Start panel
+Start measures time until the default 1024×768 Windows 10 desktop
+displays a dark Start panel
 with rendered text. Compare repeats this in two fresh contexts and counts
-exact matches among the first 240 observed modules. Hashing adds overhead,
+exact matches among the first modules observed before Start appears. It uses
+the shorter sample length for both runs, up to 240 modules. Hashing adds overhead,
 so use Start for latency measurements. Start reports the module count and
 total generated WebAssembly bytes from just before the keypress until the
-panel appears. Use `--jit-pages 3` for the original page limit.
+panel appears. `rendererCpuMs` sums Chromium renderer CPU time across
+threads, including background compilation, and can exceed `startMs`. It is
+null if the renderer process list changes during measurement.
+Use `--jit-pages 3` for the original page limit.
 Pass `--compact-loops` to run the browser with `?compact=1` and compare against the default.
 
 Quiet reports sampled CPU halt time and disk activity every 15 seconds.

@@ -111,6 +111,12 @@ vm.add_listener('emulator-ready', async () => {
     assert.equal(original.instructions, cold.instructions);
     assert.equal(original.ramSha256, cold.ramSha256);
     assert.notEqual(original.traceSha256, cold.traceSha256);
+    assert.equal(cold.efficiency, false);
+    const efficient = run('--efficiency');
+    assert.equal(efficient.efficiency, true);
+    assert.equal(efficient.ramSha256, cold.ramSha256);
+    assert.equal(efficient.instructions, cold.instructions);
+    assert(efficient.modules > 0);
     const compact = run('--compact-loops');
     assert.equal(compact.instructions, cold.instructions);
     assert.equal(compact.ramSha256, cold.ramSha256);

@@ -622,7 +622,7 @@ function createEmulator() {
   const memoryMiB = stateMemoryMiB || Number(params.get('ram') || 1024);
   memorySizeBytes = memoryMiB * 1024 * 1024;
   const options = Object.assign({
-    wasm_path: 'assets/v86/v86.wasm?v=20261213-stream1',
+    wasm_path: 'assets/v86/v86.wasm?v=20261214-heat1',
     memory_size: memorySizeBytes,
     vga_memory_size: 8 * 1024 * 1024,
     screen_container: screenContainer,
@@ -737,6 +737,7 @@ function createEmulator() {
     const pages = params.get('jitpages');
     const jitPages = ['1', '2', '3'].includes(pages) ? Number(pages) : 1;
     emulator.v86.cpu.set_jit_config(1, jitPages);
+    if(params.get('efficiency') === '1') emulator.v86.cpu.set_jit_config(4, 1);
     // Setting 3 caps block duplication in loops with multiple entry points.
     // Smaller modules can reduce compiler CPU time at the cost of more branches.
     if(params.get('compact') === '1') emulator.v86.cpu.set_jit_config(3, 0);

@@ -13,6 +13,7 @@ const { values: args } = parseArgs({
     profile: { type: 'string' },
     trace: { type: 'string' },
     cache: { type: 'string' },
+    efficiency: { type: 'boolean', default: false },
     'jit-pages': { type: 'string', default: '1' },
     'compact-loops': { type: 'boolean' },
   },
@@ -96,6 +97,7 @@ machine.add_listener('emulator-ready', async () => {
     cpu = machine.v86.cpu;
     counter = cpu.instruction_counter[0];
     cpu.set_jit_config(1, jitPages);
+    if (args.efficiency) cpu.set_jit_config(4, 1);
     // JIT setting 3 limits duplicated blocks in multi-entry loops.
     if (args['compact-loops']) cpu.set_jit_config(3, 0);
     const start = now();
@@ -227,6 +229,7 @@ async function trial(cache, prepareMs) {
     wallMs,
     cpuMs: Math.round((usage.user + usage.system) / 1000),
     jitPages,
+    efficiency: !!cpu.wm.exports.get_jit_config(4),
     compactLoops: !!args['compact-loops'],
     prepareMs,
     cache: cache?.stats,
