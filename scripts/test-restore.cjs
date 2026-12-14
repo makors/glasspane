@@ -69,7 +69,10 @@ vm.add_listener('emulator-ready', async () => {
         input: new Uint8Array(raw),
         maxBuffer: 32 * 1024 * 1024,
       });
+      if(name === 'dense' || name === 'gaps') await streamed(zst, expected);
       if(name === 'dense') {
+        await streamed(zst.subarray(0, -1), expected, 'Truncated zstd state');
+        await streamed(Buffer.concat([zst, Buffer.of(0)]), expected, 'Trailing zstd data');
         assert(zst.length > 4 * 1024 * 1024);
         for(const end of [2 * 1024 * 1024, zst.length - 1]) {
           const truncated = Uint8Array.from(zst.subarray(0, end)).buffer;
@@ -82,8 +85,57 @@ vm.add_listener('emulator-ready', async () => {
         assert(expected.equals(cpu.mem8.subarray(0)), name + ' RAM mismatch');
       }
     }
-    console.log('Raw and compressed RAM restore passed');
+    console.log('Raw, compressed and streamed RAM restore passed');
   } finally {
     await vm.destroy();
   }
 });
+
+// Deliver awkward boundaries, including splits in the magic and checksum.
+// Check the startup event, since input must stay disabled until the last byte.
+async function streamed(bytes, expected, failure = false) {
+  let offset = 0, eof = false, ready = false;
+  const machine = new V86({
+    wasm_path: asset('v86.wasm'),
+    bios: { url: asset('seabios.bin') },
+    vga_bios: { url: asset('vgabios.bin') },
+    memory_size: size,
+    hda: { buffer: new ArrayBuffer(1024 * 1024) },
+    acpi: true,
+    autostart: false,
+    disable_speaker: true,
+    net_device: { type: 'none' },
+    initial_state_stream: async () => {
+      assert(!ready, 'ready fired during snapshot download');
+      if(offset === bytes.length) {
+        eof = true;
+        return null;
+      }
+      const length = offset < 4 || bytes.length - offset <= 4 ? 1 :
+        Math.min(65537, bytes.length - offset - 4);
+      const chunk = bytes.subarray(offset, offset + length);
+      offset += chunk.length;
+      return chunk;
+    },
+  });
+  let timer;
+  try {
+    const event = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(Error('stream timed out')), 10000);
+      machine.add_listener('emulator-ready', () => {
+        ready = true;
+        resolve('ready');
+      });
+      machine.add_listener('download-error', e => resolve(e.message));
+    });
+    assert.equal(event, failure || 'ready');
+    if(!failure) {
+      assert(eof);
+      assert(expected.equals(machine.v86.cpu.mem8.subarray(0)), 'streamed RAM mismatch');
+    }
+    assert(!machine.is_running());
+  } finally {
+    clearTimeout(timer);
+    await machine.destroy();
+  }
+}

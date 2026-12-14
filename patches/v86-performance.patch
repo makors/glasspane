@@ -4,7 +4,7 @@ index e591ab43..c97fecfc 100644
 +++ b/src/acpi.js
 @@ -22,7 +22,7 @@ export function ACPI(cpu)
      var io = cpu.io;
- 
+
      var acpi = {
 -        pci_id: 0x07 << 3,
 +        pci_id: (0x01 << 3) | 3,
@@ -12,10 +12,51 @@ index e591ab43..c97fecfc 100644
              0x86, 0x80, 0x13, 0x71, 0x07, 0x00, 0x80, 0x02, 0x08, 0x00, 0x80, 0x06, 0x00, 0x00, 0x80, 0x00,
              0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 diff --git a/src/browser/starter.js b/src/browser/starter.js
-index d65bd6ca..b2752fd4 100644
+index d65bd6ca..43c4ff29 100644
 --- a/src/browser/starter.js
 +++ b/src/browser/starter.js
-@@ -700,7 +700,7 @@ V86.prototype.zstd_decompress = function(decompressed_size, src)
+@@ -1,3 +1,4 @@
++import { restore_stream } from "../state.js";
+ import { v86 } from "../main.js";
+ import { LOG_CPU, WASM_TABLE_OFFSET, WASM_TABLE_SIZE } from "../const.js";
+ import { get_rand_int, load_file, read_sized_string_from_mem } from "../lib.js";
+@@ -633,7 +634,8 @@ V86.prototype.continue_init = async function(emulator, options)
+         this.serial_adapter && this.serial_adapter.show && this.serial_adapter.show();
+         this.virtio_console_adapter && this.virtio_console_adapter.show && this.virtio_console_adapter.show();
+
+-        if(!settings.initial_state)
++        const stream = options["initial_state_stream"];
++        if(!settings.initial_state && !stream)
+         {
+             // ide needs to read the mbr to calculate the device geometry
+             if(settings.hda)
+@@ -646,7 +648,24 @@ V86.prototype.continue_init = async function(emulator, options)
+             }
+         }
+
+-        this.v86.init(settings);
++        // A partially restored machine must not accept input or start.
++        this.v86.init(settings, !!stream);
++        if(stream)
++        {
++            try
++            {
++                await restore_stream(emulator.cpu, stream);
++            }
++            catch(error)
++            {
++                this.emulator_bus.send("download-error", {
++                    file_name: "snapshot",
++                    message: String(error.message || error),
++                });
++                return;
++            }
++            this.emulator_bus.send("emulator-ready");
++        }
+
+         this.modem && this.modem.initialize();
+
+@@ -700,7 +719,7 @@ V86.prototype.zstd_decompress = function(decompressed_size, src)
   */
  V86.prototype.zstd_decompress_worker = async function(decompressed_size, src)
  {
@@ -24,10 +65,10 @@ index d65bd6ca..b2752fd4 100644
      {
          function the_worker()
          {
-@@ -748,27 +748,36 @@ V86.prototype.zstd_decompress_worker = async function(decompressed_size, src)
+@@ -748,27 +767,36 @@ V86.prototype.zstd_decompress_worker = async function(decompressed_size, src)
              };
          }
- 
+
 +        const worker_count = Math.min(4, Math.max(1, this.zstd_worker_count || 4));
          const url = URL.createObjectURL(new Blob(["(" + the_worker.toString() + ")()"], { type: "text/javascript" }));
 -        this.zstd_worker = new Worker(url);
@@ -43,7 +84,7 @@ index d65bd6ca..b2752fd4 100644
          URL.revokeObjectURL(url);
 -        this.zstd_worker.postMessage(this.wasm_source, [this.wasm_source]);
      }
- 
+
 +    const worker = this.zstd_workers[this.zstd_worker_next++ % this.zstd_workers.length];
      return new Promise(resolve => {
          const id = this.zstd_worker_request_id++;
@@ -64,7 +105,7 @@ index d65bd6ca..b2752fd4 100644
      });
 -};
 +}
- 
+
  V86.prototype.get_bzimage_initrd_from_filesystem = function(filesystem)
  {
 diff --git a/src/buffer.js b/src/buffer.js
@@ -491,7 +532,7 @@ index 4858cd48..a3c47cf6 100644
 +++ b/src/ide.js
 @@ -320,7 +320,7 @@ export function IDEController(cpu, bus, ide_config)
          const control_base1 = has_secondary ? this.secondary.control_base : 0;
- 
+
          this.name = "ide";
 -        this.pci_id = 0x1E << 3;
 +        this.pci_id = (0x01 << 3) | 1;
@@ -499,9 +540,22 @@ index 4858cd48..a3c47cf6 100644
              vendor_id & 0xFF, vendor_id >> 8, device_id & 0xFF, device_id >> 8, 0x05, 0x00, 0xA0, 0x02,
              0x00, prog_if, subclass, class_code, 0x00, 0x00, 0x00, 0x00,
 diff --git a/src/main.js b/src/main.js
-index fcc588f0..28edeec0 100644
+index fcc588f0..53450000 100644
 --- a/src/main.js
 +++ b/src/main.js
+@@ -89,10 +89,10 @@ v86.prototype.restart = function()
+     this.cpu.reboot_internal();
+ };
+
+-v86.prototype.init = function(settings)
++v86.prototype.init = function(settings, defer_ready = false)
+ {
+     this.cpu.init(settings, this.bus);
+-    this.bus.send("emulator-ready");
++    if(!defer_ready) this.bus.send("emulator-ready");
+ };
+
+ if(typeof process !== "undefined")
 @@ -113,7 +113,7 @@ if(typeof process !== "undefined")
      v86.prototype.register_yield = function() {};
      v86.prototype.unregister_yield = function() {};
@@ -592,7 +646,7 @@ index aed4f95b..76a44d18 100644
 
  #[no_mangle]
 diff --git a/src/state.js b/src/state.js
-index af430fdc..f78dbf68 100644
+index af430fdc..12704169 100644
 --- a/src/state.js
 +++ b/src/state.js
 @@ -1,6 +1,6 @@
@@ -639,9 +693,44 @@ index af430fdc..f78dbf68 100644
          dbg_assert(buffer.constructor === Uint8Array);
          buffer_block.set(buffer, buffer_infos[i].offset);
      }
-@@ -242,68 +255,103 @@ export function restore_state(cpu, state)
+@@ -199,7 +212,30 @@ export function save_state(cpu)
+ /* @param {CPU} cpu */
+ export function restore_state(cpu, state)
+ {
+-    state = new Uint8Array(state);
++    restore_steps(cpu, new Uint8Array(state)).next();
++}
++
++// Only suspend when a new compressed window is needed. Keep the synchronous
++// ArrayBuffer API and streamed restore on the same format and bounds checks.
++export async function restore_stream(cpu, next_chunk)
++{
++    const steps = restore_steps(cpu, null);
++    try
++    {
++        let step = steps.next();
++        while(!step.done)
++        {
++            step = steps.next(await next_chunk());
++        }
++    }
++    finally
++    {
++        steps.return(undefined);
++    }
++}
++
++function* restore_steps(cpu, state)
++{
 
-     if(new Uint32Array(state.buffer, 0, 1)[0] === ZSTD_MAGIC)
+     function read_state_header(state, check_length)
+     {
+@@ -240,70 +276,107 @@ export function restore_state(cpu, state)
+         return JSON.parse(info_block);
+     }
+
+-    if(new Uint32Array(state.buffer, 0, 1)[0] === ZSTD_MAGIC)
++    if(!state || new Uint32Array(state.buffer, 0, 1)[0] === ZSTD_MAGIC)
      {
 -        const ctx = cpu.zstd_create_ctx(state.length);
 -
@@ -673,7 +762,7 @@ index af430fdc..f78dbf68 100644
 +        let next = 0;
 +        let available = 0;
 +
-+        function decode(dst, count)
++        function* decode(dst, count)
          {
 -            const front_padding = (position + 3 & ~3) - position;
 -            const CHUNK_SIZE = 1 * 1024 * 1024;
@@ -684,9 +773,11 @@ index af430fdc..f78dbf68 100644
              {
 -                const ptr = cpu.zstd_read(ctx, front_padding) >>> 0;
 -                cpu.zstd_read_free(ptr, front_padding);
-+                available = Math.min(state.length - next, window_size);
-+                if(!available) throw new StateLoadError("Truncated zstd state");
-+                new Uint8Array(cpu.wasm_memory.buffer, src, available).set(state.subarray(next, next + available));
++                const chunk = state ? state.subarray(next, next + window_size) : yield;
++                if(!chunk || !chunk.length) throw new StateLoadError("Truncated zstd state");
++                available = chunk.length;
++                if(available > window_size) throw new StateLoadError("Oversized zstd window");
++                new Uint8Array(cpu.wasm_memory.buffer, src, available).set(chunk);
 +                next += available;
 +            }
 
@@ -700,13 +791,13 @@ index af430fdc..f78dbf68 100644
 
 -                let have = 0;
 -                while(have < buffer_info.length)
-+        function read(length, guest = 0)
++        function* read(length, guest = 0)
 +        {
 +            const result = guest ? null : new Uint8Array(length);
 +            for(let have = 0; have < length;)
 +            {
 +                const count = Math.min(length - have, window_size);
-+                const written = decode(guest ? guest + have : scratch, count);
++                const written = yield* decode(guest ? guest + have : scratch, count);
 +                if(!guest)
                  {
 -                    const remaining = buffer_info.length - have;
@@ -728,11 +819,11 @@ index af430fdc..f78dbf68 100644
 +
 +        try
 +        {
-+            const header = read(16);
++            const header = yield* read(16);
 +            const info_block_len = read_state_header(header, false);
 +            const total = new Uint32Array(header.buffer)[STATE_INDEX_TOTAL_LEN];
 +            if(info_block_len < 0 || info_block_len > total - 16) throw new StateLoadError("Invalid info length");
-+            const info = read_info_block(read(info_block_len));
++            const info = read_info_block(yield* read(info_block_len));
 +            const state_object = info["state"];
 +            const buffers = [];
 +            const ram = state_object[77];
@@ -746,7 +837,7 @@ index af430fdc..f78dbf68 100644
 -                buffers.push(cpu.wasm_memory.buffer.slice(offset, offset + buffer_info.length));
 -                cpu.zstd_read_free(ptr, front_padding + buffer_info.length);
 +                const padding = (4 - (position & 3)) & 3;
-+                if(padding) read(padding);
++                if(padding) yield* read(padding);
 +                const length = buffer_info.length;
 +                if(!Number.isSafeInteger(length) || length < 0 || position + padding + length > total)
 +                {
@@ -758,14 +849,14 @@ index af430fdc..f78dbf68 100644
 +                    ram["__state_type__"] === "Uint8Array" && state_object[0] === cpu.mem8.length &&
 +                    length <= state_object[0] && !(length & 4095))
 +                {
-+                    read(length, cpu.mem8.byteOffset);
++                    yield* read(length, cpu.mem8.byteOffset);
 +                    packed_size = length;
 +                    state_object[77] = null;
 +                    buffers.push(null);
 +                }
 +                else
 +                {
-+                    buffers.push(read(length).buffer);
++                    buffers.push((yield* read(length)).buffer);
 +                }
 +                position += padding + length;
              }
@@ -774,12 +865,12 @@ index af430fdc..f78dbf68 100644
 +            // Consume final alignment bytes and verify the frame trailer,
 +            // even if the checksum straddles the last input window.
 +            if(total - position > 3) throw new StateLoadError("Invalid state length");
-+            if(total > position) read(total - position);
++            if(total > position) yield* read(total - position);
 +            while(!cpu.zstd_finished(ctx))
 +            {
-+                if(decode(scratch, 1)) throw new StateLoadError("Unexpected state data");
++                if(yield* decode(scratch, 1)) throw new StateLoadError("Unexpected state data");
 +            }
-+            if(next !== state.length) throw new StateLoadError("Trailing zstd data");
++            if(state ? next !== state.length : (yield) !== null) throw new StateLoadError("Trailing zstd data");
 +            cpu.set_state(restore_buffers(state_object, buffers), packed_size);
 +        }
 +        finally

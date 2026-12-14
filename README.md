@@ -43,6 +43,7 @@ Useful development modes:
 
 - `?iso=1` boots the installer ISO directly as a compatibility test.
 - `?ram=768` changes guest RAM in MiB when no saved-state memory size is recorded; `?nostate=1` or `?fresh=1` boots without the saved state as a recovery escape hatch.
+- `?stream=0` downloads the entire snapshot before decoding it. Use this to compare with the default streaming restore.
 - `?dev=1` exposes the save-state control.
 - `?jitpages=3` restores v86's original limit of three guest code pages per compiled module. Glasspane defaults to one page to reduce compilation work while opening apps. Workloads that jump frequently between pages may benefit from a larger limit. Valid values are 1, 2 and 3.
 - `?compact=1` limits duplication of loop bodies during JIT compilation. This experimental mode can reduce compiler CPU use. Its effect on application latency varies.
@@ -82,17 +83,32 @@ new checkpoints for the new disk and remove obsolete
 
 ## Check saved states and input
 
+The browser decodes zstd snapshots as they arrive. When the response supports
+a bring-your-own-buffer reader, Glasspane reuses a 1 MiB download buffer.
+Other browsers use ordinary stream chunks or fall back to a full download.
+The VM starts only after the decoder validates the frame and reaches the
+end of the response.
+
 v86 reads compressed snapshots through a 1 MiB input window in WebAssembly
 and decompresses large packed memory buffers directly into guest RAM.
 v86 expands the pages backwards to avoid a second RAM-sized buffer. When
 saving, v86 writes runs of nonzero pages directly to the snapshot buffer. Run
 `node scripts/test-restore.cjs` with `zstd` on PATH to check raw and compressed
-states, overlapping copies, zero pages, truncated input, and WebAssembly memory growth.
+states, split headers and checksums, overlapping copies, zero pages,
+truncated and trailing input, and WebAssembly memory growth.
 
-To measure a local Windows snapshot, run `node scripts/benchmark-state.cjs --save`
-with Node.js 24 or newer. This reports restore time, process peak RSS, a SHA-256
-hash of guest RAM, and in-memory save time without starting Windows or changing
-the saved state. Run each comparison in a fresh process on the same image.
+Compare a local Windows snapshot in fresh Node.js 24 or newer processes.
+
+```sh
+node scripts/benchmark-state.cjs --stream
+node scripts/benchmark-state.cjs
+```
+
+Both runs report file read and restore time together (`loadMs`), peak
+process RSS and the SHA-256 hash of guest RAM. Verify the hashes match.
+The buffered run also reports decode and restore time alone (`restoreMs`).
+Append `--save` to time an in-memory save. Neither run starts Windows or
+changes the installed snapshot.
 The measurements exclude browser rendering, network transfer, and upload.
 
 Run `node scripts/test-disk.cjs` to check partial reads, writes spanning
@@ -170,7 +186,9 @@ node scripts/profile-browser.cjs --chromium "$(command -v chromium)" --mode comp
 node scripts/profile-browser.cjs --chromium "$(command -v chromium)" --mode quiet --seconds 120
 ```
 
-Use `--url http://127.0.0.1:PORT/` for a different local server. Start measures
+Use `--url http://127.0.0.1:PORT/` for a different local server. Compare
+`bootMs` with and without `--buffered` to measure snapshot streaming.
+Start measures
 time until the default 1024×768 Windows 10 desktop displays a dark Start panel
 with rendered text. Compare repeats this in two fresh contexts and counts
 exact matches among the first 240 observed modules. Hashing adds overhead,

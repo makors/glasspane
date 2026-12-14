@@ -1,6 +1,6 @@
 // Measure the real local snapshot without running the guest or writing files.
 const { createHash } = require('node:crypto');
-const { readFileSync } = require('node:fs');
+const { createReadStream, readFileSync } = require('node:fs');
 const path = require('node:path');
 const { zstdDecompressSync } = require('node:zlib');
 const { V86 } = require('../assets/v86/libv86.js');
@@ -16,7 +16,21 @@ if(!zstdDecompressSync) throw new Error('Use Node.js 24 or newer');
 V86.prototype.zstd_decompress_worker = async (size, bytes) =>
   zstdDecompressSync(bytes, { maxOutputLength: size });
 
+const streaming = process.argv.includes('--stream');
+const statePath = path.resolve(root, image.state_url);
+if(streaming && !statePath.endsWith('.zst')) throw Error('Streaming requires a zstd snapshot');
+let loadStart, chunks;
+async function nextChunk() {
+  if(!chunks) {
+    loadStart = performance.now();
+    chunks = createReadStream(statePath, { highWaterMark: 256 * 1024 })[Symbol.asyncIterator]();
+  }
+  const { value, done } = await chunks.next();
+  return done ? null : value;
+}
+
 const vm = new V86({
+  initial_state_stream: streaming ? nextChunk : undefined,
   wasm_path: asset('v86.wasm'),
   bios: { url: asset('seabios.bin') },
   vga_bios: { url: asset('vgabios.bin') },
@@ -32,18 +46,30 @@ const vm = new V86({
   },
 });
 
+vm.add_listener('download-error', async e => {
+  console.error(e.message || 'Snapshot download failed');
+  process.exitCode = 1;
+  await chunks?.return();
+  await vm.destroy();
+});
+
 vm.add_listener('emulator-ready', async () => {
   try {
-    const bytes = readFileSync(path.resolve(root, image.state_url));
-    const input = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-      ? bytes.buffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    const start = performance.now();
-    await vm.restore_state(input);
-    const restoreMs = Math.round(performance.now() - start);
+    let restoreMs;
+    if(!streaming) {
+      loadStart = performance.now();
+      const bytes = readFileSync(statePath);
+      const input = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const start = performance.now();
+      await vm.restore_state(input);
+      restoreMs = Math.round(performance.now() - start);
+    }
+    const loadMs = Math.round(performance.now() - loadStart);
     const peakMiB = Math.round(process.resourceUsage().maxRSS / 1024);
     const cpu = vm.v86.cpu;
     const ramSha256 = createHash('sha256').update(cpu.mem8.subarray(0)).digest('hex');
-    console.log({ image: image.image_id, restoreMs, peakMiB, ramSha256 });
+    console.log({ image: image.image_id, streaming, loadMs, ...(!streaming && { restoreMs }), peakMiB, ramSha256 });
 
     if(process.argv.includes('--save')) {
       const beforeSave = performance.now();

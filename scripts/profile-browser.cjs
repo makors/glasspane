@@ -8,6 +8,7 @@ const { values: args } = parseArgs({
     mode: { type: 'string', default: 'start' },
     seconds: { type: 'string', default: '120' },
     capture: { type: 'boolean' },
+    buffered: { type: 'boolean' },
     'jit-pages': { type: 'string', default: '1' },
     'compact-loops': { type: 'boolean' },
   },
@@ -22,6 +23,7 @@ if (!Number.isSafeInteger(timeout) || timeout < 1000) throw Error('Invalid timeo
 if (!['start', 'compare', 'quiet'].includes(args.mode) || (args.capture && args.mode !== 'quiet'))
   throw Error('Choose start, compare or quiet. Only quiet accepts --capture.');
 url.search = '?autostart=1&jitpages=' + jitPages;
+if (args.buffered) url.searchParams.set('stream', '0');
 if (args.capture) url.searchParams.set('dev', '1');
 if (args['compact-loops']) url.searchParams.set('compact', '1');
 

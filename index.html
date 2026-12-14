@@ -445,7 +445,7 @@
   </div>
 </div>
 
-<script src="assets/v86/libv86.js?v=20261213-stream1"></script>
+<script src="assets/v86/libv86.js?v=20261214-stream2"></script>
 <script>
 'use strict';
 
@@ -570,6 +570,50 @@ function imageConfig() {
   };
 }
 
+// v86 pulls at most one 1 MiB compressed window at a time. A response
+// chunk can span several windows or end halfway through a zstd block.
+function snapshotReader(manifest, signal) {
+  let reader, chunk, buffer, offset = 0, loaded = 0, lastPaint = 0;
+  return async () => {
+    if(!reader) {
+      const response = await fetch(manifest.state_url, { signal });
+      if(!response.ok || !response.body) throw new Error('Snapshot download failed');
+      // BYOB transfers ownership on each read. Reuse the returned buffer
+      // once the decoder has consumed it, even on a short network read.
+      try {
+        reader = response.body.getReader({ mode: 'byob' });
+      } catch(error) {
+        if(!(error instanceof TypeError)) throw error;
+        reader = response.body.getReader();
+      }
+      if(typeof ReadableStreamBYOBReader !== 'undefined' && reader instanceof ReadableStreamBYOBReader) {
+        buffer = new ArrayBuffer(1024 * 1024);
+      }
+    }
+    while(!chunk || offset === chunk.length) {
+      const result = buffer ? await reader.read(new Uint8Array(buffer)) : await reader.read();
+      if(buffer) buffer = result.value?.buffer;
+      if(result.done) {
+        reader.releaseLock();
+        reader = chunk = buffer = null;
+        return null;
+      }
+      chunk = result.value;
+      offset = 0;
+    }
+    const part = chunk.subarray(offset, offset + 1024 * 1024);
+    offset += part.length;
+    loaded += part.length;
+    const total = manifest.state_compressed_bytes;
+    if(total && (performance.now() - lastPaint >= 50 || loaded === total)) {
+      lastPaint = performance.now();
+      setProgress(loaded / total);
+      statsEl.textContent = `${megabytes(loaded)} of ${megabytes(total)}`;
+    }
+    return part;
+  };
+}
+
 function createEmulator() {
   const params = new URLSearchParams(location.search);
   const stateMemoryMiB = bootConfig.type === 'disk' && bootConfig.manifest.memory_size
@@ -590,8 +634,17 @@ function createEmulator() {
     net_device: { type: 'none' },
   }, imageConfig());
 
+  let snapshotController;
   if(bootConfig.type === 'disk' && bootConfig.manifest.state_url && !params.has('nostate') && !params.has('fresh')) {
-    options.initial_state = { url: bootConfig.manifest.state_url };
+    const manifest = bootConfig.manifest;
+    if(manifest.state_url.endsWith('.zst') && params.get('stream') !== '0' &&
+        typeof ReadableStream !== 'undefined' && typeof AbortController !== 'undefined' &&
+        'body' in Response.prototype) {
+      snapshotController = new AbortController();
+      options.initial_state_stream = snapshotReader(manifest, snapshotController.signal);
+    } else {
+      options.initial_state = { url: manifest.state_url };
+    }
   }
 
   emulator = new V86(options);
@@ -716,6 +769,8 @@ function createEmulator() {
     }
   });
   emulator.add_listener('download-error', e => {
+    snapshotController?.abort();
+    if(e.message) console.error(e.message);
     setPhase('idle');
     startButton.disabled = true;
     const name = (e.file_name || 'an image file').split('/').pop();
